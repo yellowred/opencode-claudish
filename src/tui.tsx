@@ -3,12 +3,19 @@ import { SyntaxStyle } from "@opentui/core"
 import { StatusChip } from "./tui/chip.js"
 import { registerCommand } from "./tui/command.js"
 import { createModel } from "./tui/model.js"
-import { RewritePanel } from "./tui/panel.js"
+import { PANEL_NAME, RewritePanel } from "./tui/panel.js"
 
 export default Plugin.define({
   id: "claudish-tui",
   setup(context) {
-    const model = createModel(context.client)
+    const model = createModel(context.client, {
+      location: context.location?.directory,
+      panelOpen: (sessionID) => {
+        const panel = context.ui.panel.current()
+        return panel?.name === PANEL_NAME && panel.sessionID === sessionID
+      },
+      toast: (toast) => context.ui.toast.show(toast),
+    })
     const syntaxStyle = SyntaxStyle.fromStyles(
       { default: { fg: context.theme.text.base } },
       context.renderer.nativeScene,

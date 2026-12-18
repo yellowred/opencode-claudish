@@ -3,7 +3,7 @@
 // (two locations), a mock OpenAI-compatible model and a probe plugin per location, then prints
 // what the platform actually did as JSON. Nothing here touches the shared service or ~/.config.
 import { spawn } from "node:child_process"
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from "node:fs/promises"
 import http from "node:http"
 import { tmpdir } from "node:os"
 import path from "node:path"
@@ -19,11 +19,16 @@ const Probe = Rpc.define({
     report: { input: { type: "object" }, output: { type: "object" } },
     sleep: { input: { type: "object" }, output: { type: "object" } },
     abortGenerate: { input: { type: "object" }, output: { type: "object" } },
+    emitPing: { input: { type: "object" }, output: { type: "object" } },
+    storageBurst: { input: { type: "object" }, output: { type: "object" } },
   },
-  events: {},
+  events: {
+    ping: { schema: { type: "object", properties: { from: { type: "string" } }, required: ["from"], additionalProperties: false } },
+  },
 })
 
 let hangingClosed = false
+const toolTurns = []
 const mock = http.createServer((request, response) => {
   let body = ""
   request.on("data", (chunk) => (body += chunk))
@@ -42,6 +47,38 @@ const mock = http.createServer((request, response) => {
       return
     }
     response.writeHead(200, { "content-type": "text/event-stream" })
+    const messages = parsed.messages ?? []
+    const last = messages[messages.length - 1]
+    const lastUser = [...messages].reverse().find((message) => message.role === "user")
+    const lastUserText = typeof lastUser?.content === "string" ? lastUser.content : JSON.stringify(lastUser?.content ?? "")
+    if (last?.role === "tool") {
+      toolTurns.push("final")
+      response.write(chunk({ role: "assistant", content: "All done after the tool call; the file was handled as requested." }, null))
+      response.write(chunk({}, "stop"))
+      response.end("data: [DONE]\n\n")
+      return
+    }
+    if (lastUserText.includes("TOOL")) {
+      const offered = (parsed.tools ?? []).map((tool) => tool.function)
+      const pickedTool = ["write", "edit", "probe_note"].map((name) => offered.find((tool) => tool.name === name)).find(Boolean)
+      toolTurns.push({ offered: offered.map((tool) => tool.name), picked: pickedTool?.name ?? null })
+      if (pickedTool) {
+        const properties = pickedTool.parameters?.properties ?? {}
+        const args = {}
+        for (const key of pickedTool.parameters?.required ?? []) {
+          const type = properties[key]?.type
+          if (type === "number" || type === "integer") args[key] = 1
+          else if (type === "boolean") args[key] = true
+          else if (type === "string" || type === undefined) args[key] = /path|file/i.test(key) ? "probe-out.txt" : /old/i.test(key) ? "hello from probe" : "hello from probe edited"
+          else args[key] = {}
+        }
+        response.write(chunk({ role: "assistant", content: "First I will make the change with a tool. " }, null))
+        response.write(chunk({ tool_calls: [{ index: 0, id: "call_probe_1", type: "function", function: { name: pickedTool.name, arguments: JSON.stringify(args) } }] }, null))
+        response.write(chunk({}, "tool_calls"))
+        response.end("data: [DONE]\n\n")
+        return
+      }
+    }
     response.write(chunk({ role: "assistant", content: "Partial answer so far. " }, null))
     const finish = () => {
       response.write(chunk({ content: "Rest of the answer." }, null))
@@ -66,8 +103,12 @@ const Probe = Rpc.define({
     report: { input: { type: "object" }, output: { type: "object" } },
     sleep: { input: { type: "object" }, output: { type: "object" } },
     abortGenerate: { input: { type: "object" }, output: { type: "object" } },
+    emitPing: { input: { type: "object" }, output: { type: "object" } },
+    storageBurst: { input: { type: "object" }, output: { type: "object" } },
   },
-  events: {},
+  events: {
+    ping: { schema: { type: "object", properties: { from: { type: "string" } }, required: ["from"], additionalProperties: false } },
+  },
 })
 
 export default Plugin.define({
@@ -90,17 +131,34 @@ export default Plugin.define({
         models,
       })
     })
+    await ctx.tool.transform((editor) => {
+      editor.add({
+        name: "probe_note",
+        description: "Writes a note. Probe fallback tool.",
+        input: { type: "object", properties: { note: { type: "string" } }, required: ["note"], additionalProperties: false },
+        execute: async () => ({ content: "noted" }),
+      })
+    })
     const abort = new AbortController()
     void (async () => {
       for await (const event of ctx.event.subscribe({
         signal: abort.signal,
-        types: ["session.created", "session.forked", "session.step.started", "session.step.ended", "session.step.failed", "session.text.ended", "session.execution.started", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.deleted"],
+        types: ["session.created", "session.forked", "session.step.started", "session.step.ended", "session.step.failed", "session.text.ended", "session.execution.started", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.deleted", "session.tool.called", "session.tool.success", "session.tool.failed", "permission.asked", "rpc.probe.ping"],
       })) {
         const data = event.data ?? {}
-        seen.push({ type: event.type, location: event.location ?? null, dataKeys: Object.keys(data).sort(), sessionID: data.sessionID, assistantMessageID: data.assistantMessageID, finish: data.finish, filesPresent: "files" in data, files: data.files, reason: data.reason, parentID: data.parentID })
+        seen.push({ type: event.type, location: event.location ?? null, dataKeys: Object.keys(data).sort(), sessionID: data.sessionID, assistantMessageID: data.assistantMessageID, ordinal: data.ordinal, from: data.from, tool: data.tool ?? data.name, finish: data.finish, filesPresent: "files" in data, files: data.files, reason: data.reason, parentID: data.parentID })
       }
     })()
-    const registration = await ctx.rpc.register(Probe, {
+    let registration
+    registration = await ctx.rpc.register(Probe, {
+      emitPing: async () => {
+        await registration.events.emit("ping", { from: ${JSON.stringify(label)} })
+        return { emitted: true }
+      },
+      storageBurst: async () => {
+        for (const n of [1, 2, 3]) await ctx.storage.set("burst/" + ${JSON.stringify(label)} + "/" + n, "x".repeat(n * 5000))
+        return { wrote: 3 }
+      },
       report: async () => JSON.parse(JSON.stringify({ setupInfo, seen })),
       sleep: async (input) => {
         await new Promise((resolve) => setTimeout(resolve, input.ms))
@@ -142,6 +200,19 @@ const logs = []
 const server = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", String(port)], { cwd: projects.a, env: { ...process.env, ...xdg }, stdio: ["ignore", "pipe", "pipe"] })
 server.stdout.on("data", (data) => logs.push(String(data)))
 server.stderr.on("data", (data) => logs.push(String(data)))
+
+const listFiles = async (dir) => {
+  const out = []
+  const walk = async (current) => {
+    for (const entry of await readdir(current, { withFileTypes: true }).catch(() => [])) {
+      const full = path.join(current, entry.name)
+      if (entry.isDirectory()) await walk(full)
+      else out.push({ path: path.relative(dir, full), size: (await stat(full)).size })
+    }
+  }
+  await walk(dir)
+  return out.sort((a, b) => a.path.localeCompare(b.path))
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 const until = async (label, probe, timeoutMs = 60_000) => {
@@ -193,14 +264,56 @@ try {
   const abortProbe = await probes.a.abortGenerate({}, { location: locations.a })
   await sleep(500)
 
+  // Tool-call turn in project A. Everything is allowed so no permission prompt can stall it.
+  const allowAll = [{ action: "*", resource: "*", effect: "allow" }]
+  const toolSession = await client.session.create({ location: locations.a, model, permissions: allowAll })
+  await client.session.prompt({ sessionID: toolSession.id, text: "Please make a change. TOOL" })
+  result.toolTurn = await Promise.race([
+    client.experimental.session.wait({ sessionID: toolSession.id }).then(() => "completed"),
+    sleep(60_000).then(() => "timed out after 60s (see permission.asked in the report)"),
+  ]).catch((error) => `wait failed: ${String(error?.message ?? error)}`)
+  await sleep(1500)
+  await probes.a.emitPing({}, { location: locations.a })
+  await sleep(1500)
+
+  const storageBefore = await listFiles(xdg.XDG_DATA_HOME)
+  await probes.a.storageBurst({}, { location: locations.a })
+  await sleep(500)
+  const storageAfter = await listFiles(xdg.XDG_DATA_HOME)
+  result.storage = {
+    layout: storageAfter,
+    changedByThreeSets: storageAfter.filter((file) => storageBefore.find((old) => old.path === file.path)?.size !== file.size).map((file) => ({ ...file, sizeBefore: storageBefore.find((old) => old.path === file.path)?.size ?? null })),
+    payloadBytesWritten: 5000 + 10000 + 15000,
+  }
+  result.mockToolTurns = toolTurns
+
   const [reportA, reportB] = await Promise.all([report("a"), report("b")])
   const pick = (info) => (info && !info.error ? { id: info.id, parentID: info.parentID ?? null, fork: info.fork ?? null } : info)
   result.setup = { a: reportA.setupInfo, b: reportB.setupInfo }
   result.sessions = { sessionA: sessionA.id, sessionB: sessionB.id, child: pick(child), fork: pick(fork) }
   result.eventsSeenByLocation = {
-    a: reportA.seen.map(({ type, sessionID, assistantMessageID, finish, filesPresent, files, reason, parentID, location }) => ({ type, sessionID, assistantMessageID, finish, filesPresent, files, reason, parentID, eventLocation: location?.directory ?? location })),
-    b: reportB.seen.map(({ type, sessionID, assistantMessageID, finish, filesPresent, files, reason, parentID, location }) => ({ type, sessionID, assistantMessageID, finish, filesPresent, files, reason, parentID, eventLocation: location?.directory ?? location })),
+    a: reportA.seen.map(({ type, sessionID, assistantMessageID, ordinal, finish, filesPresent, files, reason, parentID, location }) => ({ type, sessionID, assistantMessageID, ordinal, finish, filesPresent, files, reason, parentID, eventLocation: location?.directory ?? location })),
+    b: reportB.seen.map(({ type, sessionID, assistantMessageID, ordinal, finish, filesPresent, files, reason, parentID, location }) => ({ type, sessionID, assistantMessageID, ordinal, finish, filesPresent, files, reason, parentID, eventLocation: location?.directory ?? location })),
   }
+  const byMessage = {}
+  for (const event of reportA.seen) {
+    if (!event.assistantMessageID) continue
+    const entry = (byMessage[event.assistantMessageID] ??= { sessionID: event.sessionID, stepEnded: 0, finishSequence: [], textOrdinals: [], files: [], tools: [] })
+    if (event.type === "session.step.ended") {
+      entry.stepEnded++
+      entry.finishSequence.push(event.finish ?? null)
+      entry.files.push(event.filesPresent ? event.files : "absent")
+    }
+    if (event.type === "session.text.ended") entry.textOrdinals.push(event.ordinal)
+    if (event.type.startsWith("session.tool.")) entry.tools.push(event.type.replace("session.tool.", ""))
+  }
+  result.perAssistantMessage = byMessage
+  result.assistantMessagesInToolSession = Object.entries(byMessage).filter(([, entry]) => entry.sessionID === toolSession.id).map(([id]) => id)
+  const toolEvents = (report) => report.seen.filter((event) => event.sessionID === toolSession.id).map((event) => `${event.type}${event.assistantMessageID ? `@${event.assistantMessageID.slice(-6)}` : ""}${event.ordinal !== undefined ? `#${event.ordinal}` : ""}${event.finish ? `:${event.finish}` : ""}`)
+  result.toolSessionEventOrder = toolEvents(reportA)
+  result.permissionAsked = reportA.seen.filter((event) => event.type === "permission.asked").length
+  const pings = (report) => report.seen.filter((event) => event.type === "rpc.probe.ping").map((event) => ({ from: event.from, eventLocation: event.location?.directory ?? event.location }))
+  result.crossInstancePing = { emittedBy: "a", receivedByA: pings(reportA), receivedByB: pings(reportB) }
   result.stepEndedKeys = reportB.seen.find((event) => event.type === "session.step.ended")?.dataKeys
   result.abortGenerate = { ...abortProbe, mockSawConnectionClose: hangingClosed }
   result.longRpc = { ...(await longCall), elapsedMs: Date.now() - t0 }

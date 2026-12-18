@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { parseGetRewriteInput, parseOverridePatch, parseRewriteView, parseStateView } from "../src/protocol.js"
+import { parseGetRewriteInput, parseOverridePatch, parseRewriteEvent, parseRewriteView, parseStateView } from "../src/protocol.js"
 import { Claudish } from "../src/rpc.js"
 import { resolveSettings } from "../src/server/settings.js"
 
@@ -159,6 +159,22 @@ describe("Claudish RPC contract", () => {
 
   it("keeps rewrite text out of the update event", () => {
     const properties = Object.keys((Claudish.events.rewriteUpdated.schema as { properties: object }).properties)
-    expect(properties).toEqual(["sessionID", "messageID", "status"])
+    expect(properties).toEqual(["sessionID", "messageID", "status", "kind", "reason", "provider", "model"])
+    expect(Claudish.events.rewriteUpdated.schema.required).toEqual(["sessionID", "messageID", "status"])
+  })
+
+  it("parses a rewrite event with or without the failure fields and bounds long strings", () => {
+    expect(parseRewriteEvent({ sessionID: "s", messageID: "m", status: "ready" })).toEqual({ sessionID: "s", messageID: "m", status: "ready" })
+    expect(
+      parseRewriteEvent({ sessionID: "s", messageID: "m", status: "failed", kind: "unreachable", reason: "r", provider: "ollama", model: "gemma" }),
+    ).toEqual({ sessionID: "s", messageID: "m", status: "failed", kind: "unreachable", reason: "r", provider: "ollama", model: "gemma" })
+    expect(parseRewriteEvent({ sessionID: "s", messageID: "m", status: "skipped", kind: "no_model" })?.kind).toBe("no_model")
+    expect(parseRewriteEvent({ sessionID: "s", messageID: "m", status: "failed", kind: "from-the-future" })).toEqual({ sessionID: "s", messageID: "m", status: "failed" })
+    const long = parseRewriteEvent({ sessionID: "s", messageID: "m", status: "failed", reason: "x".repeat(5000), model: "y".repeat(5000) })
+    expect(long?.reason).toHaveLength(300)
+    expect(long?.model).toHaveLength(128)
+    expect(parseRewriteEvent({ sessionID: "s", status: "ready" })).toBeUndefined()
+    expect(parseRewriteEvent({ sessionID: "s", messageID: "m", status: "weird" })).toBeUndefined()
+    expect(parseRewriteEvent(null)).toBeUndefined()
   })
 })

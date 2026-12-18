@@ -4,6 +4,24 @@ export type RewriteStatus = "none" | "pending" | "ready" | "skipped" | "failed"
 /** Reason of the skipped record stored for an answer below the prose threshold; `/claudish retry` overrides it. */
 export const SHORT_REASON = "the answer is short"
 
+/** Why a rewrite failed; the provider's classification, carried to the panel and to notices. */
+export const FAILURE_KINDS = ["timeout", "unreachable", "model_missing", "provider_error", "empty", "truncated"] as const
+export type FailureKind = (typeof FAILURE_KINDS)[number]
+
+export function isFailureKind(value: unknown): value is FailureKind {
+  return typeof value === "string" && (FAILURE_KINDS as readonly string[]).includes(value)
+}
+
+/** A failure kind, or the skipped record that asks the user to choose a model. */
+export type NoticeKind = FailureKind | "no_model"
+
+export function isNoticeKind(value: unknown): value is NoticeKind {
+  return value === "no_model" || isFailureKind(value)
+}
+
+export const EVENT_REASON_LIMIT = 300
+export const EVENT_NAME_LIMIT = 128
+
 export type SettingSource = "override" | "option" | "default"
 
 export type ProviderID = "stub" | "ollama"
@@ -52,6 +70,34 @@ export interface RewriteView {
   model?: string
   /** Epoch milliseconds when a pending rewrite started. */
   startedAt?: number
+}
+
+/** The payload of the `rewriteUpdated` event; everything after `status` is optional so older publishers still parse. */
+export interface RewriteEvent {
+  sessionID: string
+  messageID: string
+  status: RewriteStatus
+  kind?: NoticeKind
+  reason?: string
+  provider?: string
+  model?: string
+}
+
+export function boundedText(value: string, limit: number): string {
+  return value.length <= limit ? value : `${value.slice(0, limit - 1)}…`
+}
+
+export function parseRewriteEvent(value: unknown): RewriteEvent | undefined {
+  if (!isRecord(value)) return undefined
+  const { sessionID, messageID, status, kind, reason, provider, model } = value
+  if (typeof sessionID !== "string" || typeof messageID !== "string") return undefined
+  if (typeof status !== "string" || !STATUSES.includes(status)) return undefined
+  const event: RewriteEvent = { sessionID, messageID, status: status as RewriteStatus }
+  if (isNoticeKind(kind)) event.kind = kind
+  if (typeof reason === "string") event.reason = boundedText(reason, EVENT_REASON_LIMIT)
+  if (typeof provider === "string") event.provider = boundedText(provider, EVENT_NAME_LIMIT)
+  if (typeof model === "string") event.model = boundedText(model, EVENT_NAME_LIMIT)
+  return event
 }
 
 /** Stored overrides: an absent key falls through to the plugin option or default. */
