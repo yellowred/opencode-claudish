@@ -1,7 +1,7 @@
 import { labelFor } from "../core/labels.js"
 import { passesGate } from "../core/prose.js"
 import { buildSystemPrompt } from "../core/prompt.js"
-import { SHORT_REASON, type OverridePatch, Overrides, RewriteStatus, RewriteView, Settings, StateView } from "../protocol.js"
+import { boundedText, EVENT_NAME_LIMIT, EVENT_REASON_LIMIT, SHORT_REASON, type NoticeKind, type OverridePatch, Overrides, RewriteStatus, RewriteView, Settings, StateView } from "../protocol.js"
 import { Deduper, isUsableFinish, normalizeEvent, REMOTE_STATE_EVENT, TOOL_CALLS_FINISH, type NormalizedEvent, type RawEvent } from "./events.js"
 import { ProviderError, type ProviderErrorKind, type RewriteProvider } from "./provider.js"
 import type { QuestionSource } from "./question.js"
@@ -21,7 +21,7 @@ export interface ServiceDeps {
   /** Reads the prompt file; undefined when it is missing or unreadable. */
   readFile?: (path: string) => Promise<string | undefined>
   options: Readonly<Record<string, unknown>>
-  publishRewrite: (sessionID: string, messageID: string, status: RewriteStatus) => Promise<void> | void
+  publishRewrite: (sessionID: string, messageID: string, status: RewriteStatus, detail?: PublishDetail) => Promise<void> | void
   publishState: () => Promise<void> | void
   log?: (message: string) => void
   now?: () => number
@@ -65,6 +65,23 @@ function applyChange(base: Overrides, change: OverrideChange): Overrides {
 
 function sameOverrides(a: Overrides, b: Overrides): boolean {
   return JSON.stringify([a.enabled, a.style, a.language, a.model]) === JSON.stringify([b.enabled, b.style, b.language, b.model])
+}
+
+/** What a notice needs to say why a rewrite did not happen, without an RPC call. */
+export interface PublishDetail {
+  kind?: NoticeKind
+  reason?: string
+  provider?: string
+  model?: string
+}
+
+function detailOf(record: StoredRewrite): PublishDetail {
+  return {
+    ...(record.kind === undefined ? {} : { kind: record.kind }),
+    ...(record.reason === undefined ? {} : { reason: boundedText(record.reason, EVENT_REASON_LIMIT) }),
+    provider: boundedText(record.provider, EVENT_NAME_LIMIT),
+    model: boundedText(record.model, EVENT_NAME_LIMIT),
+  }
 }
 
 interface Pending {
@@ -438,29 +455,37 @@ export class Service {
     }
     if (settings.provider !== "stub" && settings.model === "") {
       this.counters.skippedNoModel++
-      return this.commitSkipped(sessionID, messageID, NO_MODEL_REASON, mode.supersede)
+      return this.commitSkipped(sessionID, messageID, NO_MODEL_REASON, mode.supersede, "no_model")
     }
     this.schedule(sessionID, messageID, text, mode.supersede)
     return { status: "pending", messageID, startedAt: this.pending.get(messageID)?.startedAt ?? this.now() }
   }
 
-  private async commitSkipped(sessionID: string, messageID: string, reason: string, supersede: boolean): Promise<RewriteView> {
+  private async commitSkipped(
+    sessionID: string,
+    messageID: string,
+    reason: string,
+    supersede: boolean,
+    kind?: NoticeKind,
+  ): Promise<RewriteView> {
     const settings = this.getState().settings
     const generation = this.generation(sessionID)
     if (supersede) this.cancelSessionJobs(sessionID)
-    await this.store.putRewrite(sessionID, messageID, {
+    const record: StoredRewrite = {
       status: "skipped",
       reason,
+      ...(kind === undefined ? {} : { kind }),
       provider: settings.provider,
       model: settings.model,
       at: this.now(),
-    }, this.deps.location)
+    }
+    await this.store.putRewrite(sessionID, messageID, record, this.deps.location)
     if (generation !== this.generation(sessionID)) {
       await this.store.clearSession(sessionID)
       return { status: "none" }
     }
     this.latestInMemory.set(sessionID, messageID)
-    await this.publish(sessionID, messageID, "skipped")
+    await this.publish(sessionID, messageID, "skipped", detailOf(record))
     return { status: "skipped", messageID, reason }
   }
 
@@ -558,6 +583,7 @@ export class Service {
       }
       record = {
         status: "failed",
+        kind: error instanceof ProviderError ? error.kind : "provider_error",
         reason:
           error instanceof ProviderError
             ? (error.userMessage ?? failureReason(error.kind, settings))
@@ -585,7 +611,7 @@ export class Service {
     this.pending.delete(messageID)
     if (record.status === "ready") this.counters.committed++
     else this.counters.failed++
-    await this.publish(sessionID, messageID, record.status)
+    await this.publish(sessionID, messageID, record.status, detailOf(record))
   }
 
   private release(sessionID: string, messageID: string, jobID: number): void {
@@ -625,8 +651,8 @@ export class Service {
     return this.generations.get(sessionID) ?? 0
   }
 
-  private async publish(sessionID: string, messageID: string, status: RewriteStatus): Promise<void> {
-    await this.safely(() => this.deps.publishRewrite(sessionID, messageID, status))
+  private async publish(sessionID: string, messageID: string, status: RewriteStatus, detail?: PublishDetail): Promise<void> {
+    await this.safely(() => this.deps.publishRewrite(sessionID, messageID, status, detail))
   }
 
   private async safely(action: () => Promise<void> | void): Promise<void> {

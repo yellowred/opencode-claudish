@@ -1,10 +1,6 @@
-export type ProviderErrorKind =
-  | "timeout"
-  | "unreachable"
-  | "model_missing"
-  | "provider_error"
-  | "empty"
-  | "truncated"
+import type { FailureKind } from "../protocol.js"
+
+export type ProviderErrorKind = FailureKind
 
 export class ProviderError extends Error {
   constructor(

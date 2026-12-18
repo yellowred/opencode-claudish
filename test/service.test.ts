@@ -3,6 +3,7 @@ import { SHORT_REASON, type RewriteStatus } from "../src/protocol.js"
 import { labelFor } from "../src/core/labels.js"
 import { ProviderError, STUB_PREFIX, StubProvider, type RewriteProvider, type RewriteRequest } from "../src/server/provider.js"
 import { REMOTE_STATE_EVENT } from "../src/server/events.js"
+import type { PublishDetail } from "../src/server/service.js"
 import { NO_MODEL_REASON, NOT_OWNER_REASON, OVERRIDE_POLL_MS, Service, type ServiceDeps } from "../src/server/service.js"
 import { Store } from "../src/server/store.js"
 import { BufferedTextSource, type TextSource } from "../src/server/text.js"
@@ -1181,5 +1182,80 @@ describe("Service override propagation", () => {
     await b.service.handleEvent(at(B, { type: "session.execution.interrupted", data: { sessionID: "s" } }))
     await b.service.handleEvent(at(B, { type: "session.deleted", data: { sessionID: "s" } }))
     expect(reads).toBe(0)
+  })
+})
+
+describe("Service failure classification", () => {
+  function capture(provider: RewriteProvider, extra: Record<string, unknown> = {}) {
+    const events: Array<{ status: RewriteStatus; detail: PublishDetail | undefined }> = []
+    const harness = setup(provider, extra, {
+      publishRewrite: (_sessionID, _messageID, status, detail) => void events.push({ status, detail }),
+    })
+    return { ...harness, events }
+  }
+
+  it("stores the kind of a failed record and publishes it with the reason, provider and model", async () => {
+    const { answer, store, events } = capture(new StubProvider({ fail: "unreachable" }))
+    await answer("s", "m", "text")
+    await flush()
+    expect(await store.getRewrite("s", "m")).toMatchObject({ status: "failed", kind: "unreachable" })
+    expect(events.at(-1)).toEqual({
+      status: "failed",
+      detail: { kind: "unreachable", reason: "the rewrite provider could not be reached", provider: "stub", model: "stub" },
+    })
+  })
+
+  it.each(["timeout", "unreachable", "model_missing", "provider_error", "empty", "truncated"] as const)("carries %s from the provider", async (kind) => {
+    const recorder = new Recorder()
+    recorder.failWith = new ProviderError(kind, "x")
+    const { answer, store } = capture(recorder, { model: "gemma" })
+    await answer("s", "m", "text")
+    await flush()
+    expect(await store.getRewrite("s", "m")).toMatchObject({ status: "failed", kind })
+  })
+
+  it("maps an unexpected exception to provider_error", async () => {
+    const provider: RewriteProvider = {
+      id: "broken",
+      rewrite: async () => {
+        throw new TypeError("boom")
+      },
+    }
+    const { answer, store, events } = capture(provider)
+    await answer("s", "m", "text")
+    await flush()
+    expect(await store.getRewrite("s", "m")).toMatchObject({ status: "failed", kind: "provider_error", reason: "unexpected error: boom" })
+    expect(events.at(-1)?.detail?.kind).toBe("provider_error")
+  })
+
+  it("bounds the published reason and model", async () => {
+    const recorder = new Recorder()
+    recorder.failWith = new ProviderError("provider_error", "x", "r".repeat(1000))
+    const { answer, events } = capture(recorder, { model: "m".repeat(400) })
+    await answer("s", "m", "text")
+    await flush()
+    expect(events.at(-1)?.detail?.reason).toHaveLength(300)
+    expect(events.at(-1)?.detail?.model).toHaveLength(128)
+  })
+
+  it("marks the skipped record for a missing model as no_model", async () => {
+    const { answer, store, events } = capture(new Recorder(), { provider: "ollama" })
+    await answer("s", "m", "text")
+    expect(await store.getRewrite("s", "m")).toMatchObject({ status: "skipped", kind: "no_model" })
+    expect(events.at(-1)).toEqual({ status: "skipped", detail: { kind: "no_model", reason: NO_MODEL_REASON, provider: "ollama", model: "" } })
+  })
+
+  it("reads a legacy failed record without a kind and drops an unknown kind", async () => {
+    const { store, kv } = setup()
+    kv.data.set("rewrite/s/old", { status: "failed", reason: "x", provider: "stub", model: "stub", at: 1 })
+    kv.data.set("rewrite/s/future", { status: "failed", kind: "from-the-future", reason: "x", provider: "stub", model: "stub", at: 1 })
+    expect(await store.getRewrite("s", "old")).toEqual({ status: "failed", reason: "x", provider: "stub", model: "stub", at: 1 })
+    expect(await store.getRewrite("s", "future")).toEqual({ status: "failed", reason: "x", provider: "stub", model: "stub", at: 1 })
+  })
+
+  it("publishes no failure detail for a pending update", async () => {
+    const { answer, events } = capture(new Gated())
+    await answer("s", "m", "text")
+    expect(events[0]).toEqual({ status: "pending", detail: undefined })
   })
 })

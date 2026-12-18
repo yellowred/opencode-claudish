@@ -50,7 +50,8 @@ export default Plugin.define({
         if (id === "ollama") return new OllamaProvider({ baseUrl: settings.ollamaUrl, timeoutMs: settings.timeoutMs })
         return undefined
       },
-      publishRewrite: (sessionID, messageID, status) => events?.emit("rewriteUpdated", { sessionID, messageID, status }),
+      publishRewrite: (sessionID, messageID, status, detail) =>
+        events?.emit("rewriteUpdated", { sessionID, messageID, status, ...detail }),
       publishState: () => events?.emit("stateUpdated", {}),
       log,
     })

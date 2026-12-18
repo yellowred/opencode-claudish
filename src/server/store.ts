@@ -1,5 +1,5 @@
 import { isStyle } from "../core/prompt.js"
-import type { Overrides } from "../protocol.js"
+import { isNoticeKind, type NoticeKind, type Overrides } from "../protocol.js"
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json }
 
@@ -19,6 +19,8 @@ export interface StoredRewrite {
   text?: string
   label?: string
   reason?: string
+  /** Set on failed records and on the skipped record for a missing model; absent on older records. */
+  kind?: NoticeKind
   provider: string
   model: string
   at: number
@@ -78,7 +80,12 @@ export class Store {
 
   async getRewrite(sessionID: string, messageID: string): Promise<StoredRewrite | undefined> {
     const value = await this.read(keys.rewrite(sessionID, messageID))
-    return isStoredRewrite(value) ? value : undefined
+    if (!isStoredRewrite(value)) return undefined
+    // A kind written by a newer version is dropped rather than failing the whole record.
+    const kind: unknown = value.kind
+    if (kind === undefined || isNoticeKind(kind)) return value
+    const { kind: _unknown, ...rest } = value as StoredRewrite
+    return rest
   }
 
   /** Writes the record and moves the session's latest pointer to it, stamped with the owner's directory when known. */

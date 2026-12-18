@@ -117,6 +117,13 @@ export const Claudish = Rpc.define({
           sessionID: { type: "string" },
           messageID: { type: "string" },
           status: { type: "string", enum: ["none", "pending", "ready", "skipped", "failed"] },
+          kind: {
+            type: "string",
+            enum: ["timeout", "unreachable", "model_missing", "provider_error", "empty", "truncated", "no_model"],
+          },
+          reason: { type: "string" },
+          provider: { type: "string" },
+          model: { type: "string" },
         },
         required: ["sessionID", "messageID", "status"],
         additionalProperties: false,
