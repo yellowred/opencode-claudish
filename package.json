@@ -12,7 +12,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "smoke": "node scripts/smoke-e2e.mjs"
+    "smoke": "node scripts/smoke-e2e.mjs",
+    "probe": "node scripts/probe-platform.mjs"
   },
   "dependencies": {
     "@opencode/plugin": "^2.6.3"
@@ -26,8 +27,12 @@
     "@opencode/theme": "^2.6.3",
     "@opentui/core": "^0.9.18",
     "@opentui/solid": "^0.9.18",
+    "esbuild": "^0.28.2",
     "solid-js": "^1.9.21",
     "typescript": "^5.6.0",
     "vitest": "^2.1.0"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
