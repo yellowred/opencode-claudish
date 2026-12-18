@@ -36,9 +36,33 @@ describe("parseOverridePatch", () => {
     [{}, "patch"],
     [{ patch: null }, "patch"],
     [{ patch: { enabled: 1 } }, "patch.enabled"],
-    [{ patch: { model: "x" } }, "patch.model"],
+    [{ patch: { provider: "ollama" } }, "patch.provider"],
+    [{ patch: { style: "formal" } }, "patch.style"],
+    [{ patch: { language: 3 } }, "patch.language"],
+    [{ patch: { model: "has space" } }, "patch.model"],
+    [{ patch: { model: 7 } }, "patch.model"],
   ])("rejects %j", (input, field) => {
     expect(parseOverridePatch(input)).toMatchObject({ ok: false, field })
+  })
+})
+
+describe("parseOverridePatch for the rewrite settings", () => {
+  it("accepts style, language and model, with empty strings as clears", () => {
+    expect(parseOverridePatch({ patch: { style: "5y", language: "Esperanto", model: "llama3.2:3b" } })).toEqual({
+      ok: true,
+      value: { style: "5y", language: "Esperanto", model: "llama3.2:3b" },
+    })
+    expect(parseOverridePatch({ patch: { style: "", language: "", model: "" } })).toEqual({
+      ok: true,
+      value: { style: "", language: "", model: "" },
+    })
+  })
+
+  it("normalizes the language to a short plain name", () => {
+    expect(parseOverridePatch({ patch: { language: "  Brazilian \n Portuguese  and more words " } })).toEqual({
+      ok: true,
+      value: { language: "Brazilian Portuguese and" },
+    })
   })
 })
 
@@ -64,24 +88,65 @@ describe("response parsers", () => {
 })
 
 describe("resolveSettings", () => {
-  it("applies override over option over default, with provenance", () => {
+  const allDefault = {
+    enabled: "default",
+    provider: "default",
+    model: "default",
+    ollamaUrl: "default",
+    style: "default",
+    language: "default",
+    minChars: "default",
+    promptFile: "default",
+    timeoutMs: "default",
+  }
+
+  it("has the documented defaults", () => {
     expect(resolveSettings({}, {})).toEqual({
-      settings: { enabled: true, provider: "stub", model: "stub" },
-      provenance: { enabled: "default", provider: "default", model: "default" },
+      settings: {
+        enabled: true,
+        provider: "stub",
+        model: "stub",
+        ollamaUrl: "http://localhost:11434",
+        style: "",
+        language: "",
+        minChars: 200,
+        promptFile: "",
+        timeoutMs: 45000,
+      },
+      provenance: allDefault,
     })
-    expect(resolveSettings({}, { enabled: false, model: "m1" })).toEqual({
-      settings: { enabled: false, provider: "stub", model: "m1" },
-      provenance: { enabled: "option", provider: "default", model: "option" },
+  })
+
+  it("applies override over option over default, with provenance", () => {
+    const resolved = resolveSettings({ style: "tldr", model: "big" }, { enabled: false, model: "m1", style: "5y", language: "Esperanto", minChars: 50 })
+    expect(resolved.settings).toMatchObject({ enabled: false, model: "big", style: "tldr", language: "Esperanto", minChars: 50 })
+    expect(resolved.provenance).toMatchObject({
+      enabled: "option",
+      model: "override",
+      style: "override",
+      language: "option",
+      minChars: "option",
+      provider: "default",
     })
     expect(resolveSettings({ enabled: true }, { enabled: false }).provenance.enabled).toBe("override")
   })
 
-  it("ignores options of the wrong type", () => {
-    expect(resolveSettings({}, { enabled: "no", provider: 3 }).provenance).toEqual({
-      enabled: "default",
-      provider: "default",
-      model: "default",
-    })
+  it("ignores options of the wrong type or outside their range", () => {
+    expect(
+      resolveSettings(
+        {},
+        { enabled: "no", provider: 3, style: "formal", minChars: -1, timeoutMs: 0, ollamaUrl: "", model: "", language: 4 },
+      ).provenance,
+    ).toEqual(allDefault)
+    expect(resolveSettings({}, { provider: "openai" }).settings.provider).toBe("stub")
+  })
+
+  it("has no shipped model for ollama", () => {
+    const unset = resolveSettings({}, { provider: "ollama" })
+    expect(unset.settings.model).toBe("")
+    expect(unset.provenance.model).toBe("default")
+    expect(resolveSettings({ model: "gemma" }, { provider: "ollama" }).settings.model).toBe("gemma")
+    expect(resolveSettings({}, { provider: "ollama", model: "qwen" }).settings.model).toBe("qwen")
   })
 })
 

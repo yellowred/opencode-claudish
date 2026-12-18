@@ -1,12 +1,20 @@
 import { describe, expect, it } from "vitest"
-import type { RewriteStatus } from "../src/protocol.js"
-import { STUB_PREFIX, StubProvider, type RewriteProvider, type RewriteRequest } from "../src/server/provider.js"
-import { Service } from "../src/server/service.js"
+import { SHORT_REASON, type RewriteStatus } from "../src/protocol.js"
+import { labelFor } from "../src/core/labels.js"
+import { ProviderError, STUB_PREFIX, StubProvider, type RewriteProvider, type RewriteRequest } from "../src/server/provider.js"
+import { NO_MODEL_REASON, Service, type ServiceDeps } from "../src/server/service.js"
 import { Store } from "../src/server/store.js"
 import { BufferedTextSource } from "../src/server/text.js"
 import { deferred, flush, MemoryKv, stepEnded, textEnded, type Deferred } from "./helpers.js"
 
-function setup(provider: RewriteProvider = new StubProvider(), options: Record<string, unknown> = {}) {
+const DEFAULT_LABEL = labelFor("")
+
+function setup(
+  provider: RewriteProvider = new StubProvider(),
+  extra: Record<string, unknown> = {},
+  deps: Partial<ServiceDeps> = {},
+) {
+  const options = { minChars: 0, ...extra }
   const kv = new MemoryKv()
   const store = new Store(kv)
   const text = new BufferedTextSource()
@@ -21,6 +29,7 @@ function setup(provider: RewriteProvider = new StubProvider(), options: Record<s
     publishRewrite: (sessionID, messageID, status) => void published.push([sessionID, messageID, status]),
     publishState: () => void stateEvents++,
     now: () => 1000,
+    ...deps,
   })
   const answer = async (sessionID: string, messageID: string, body: string, finish = "stop") => {
     await service.handleEvent(textEnded(sessionID, messageID, 0, body))
@@ -54,7 +63,9 @@ describe("Service completion handling", () => {
       status: "ready",
       messageID: "m1",
       text: `${STUB_PREFIX} The deployment finished and all checks passed.`,
-      label: "stub",
+      label: DEFAULT_LABEL,
+      provider: "stub",
+      model: "stub",
     })
     expect(service.counters.scheduled).toBe(1)
     expect(service.counters.skippedDuplicate).toBe(1)
@@ -88,7 +99,7 @@ describe("Service completion handling", () => {
       store: first.store,
       text,
       feed: text,
-      options: {},
+      options: { minChars: 0 },
       provider: () => new StubProvider(),
       publishRewrite: () => {},
       publishState: () => {},
@@ -114,7 +125,7 @@ describe("Service location filter", () => {
       store: new Store(new MemoryKv()),
       text,
       feed: text,
-      options: {},
+      options: { minChars: 0 },
       location: directory,
       provider: () => new StubProvider(),
       publishRewrite: () => {},
@@ -156,7 +167,13 @@ describe("Service failures", () => {
     const { service, answer, published } = setup(new StubProvider({ fail }))
     await answer("s", "m", "text")
     await flush()
-    expect(await service.getRewrite({ sessionID: "s" })).toEqual({ status: "failed", messageID: "m", reason })
+    expect(await service.getRewrite({ sessionID: "s" })).toEqual({
+      status: "failed",
+      messageID: "m",
+      reason,
+      provider: "stub",
+      model: "stub",
+    })
     expect(published.at(-1)?.[2]).toBe("failed")
   })
 
@@ -363,5 +380,242 @@ describe("Service disposal", () => {
     await flush()
     service.dispose()
     expect(gated.calls[0]?.request.signal.aborted).toBe(true)
+  })
+})
+
+/** Provider that records each request and answers with the system prompt's first words. */
+class Recorder implements RewriteProvider {
+  readonly id = "recorder"
+  readonly requests: RewriteRequest[] = []
+  failWith: ProviderError | undefined
+  async rewrite(request: RewriteRequest) {
+    this.requests.push(request)
+    if (this.failWith) throw this.failWith
+    return { text: `rewrite ${this.requests.length}` }
+  }
+}
+
+const LONG = "This answer is long enough to pass a small prose threshold, so it should be rewritten."
+
+describe("Service prose gate", () => {
+  it("stores a skipped record for a short answer, publishes it, and never calls the provider", async () => {
+    const recorder = new Recorder()
+    const { service, answer, published } = setup(recorder, { minChars: 50 })
+    await answer("s", "m", "too short")
+    await flush()
+    expect(await service.getRewrite({ sessionID: "s" })).toEqual({
+      status: "skipped",
+      messageID: "m",
+      reason: SHORT_REASON,
+      provider: "stub",
+      model: "stub",
+    })
+    expect(recorder.requests).toHaveLength(0)
+    expect(published.map(([, , status]) => status)).toEqual(["skipped"])
+    expect(service.counters.skippedShort).toBe(1)
+  })
+
+  it("does not count fenced code toward the threshold", async () => {
+    const { service, answer } = setup(new Recorder(), { minChars: 30 })
+    await answer("s", "m", `short\n\`\`\`\n${"x".repeat(200)}\n\`\`\``)
+    expect((await service.getRewrite({ sessionID: "s" })).status).toBe("skipped")
+  })
+
+  it("lets a retry override the gate, even while claudish is off", async () => {
+    const recorder = new Recorder()
+    const { service, answer } = setup(recorder, { minChars: 50 })
+    await answer("s", "m", "too short")
+    await flush()
+    await service.setOverride({ enabled: false })
+    expect((await service.getRewrite({ sessionID: "s" })).status).toBe("skipped")
+    expect((await service.getRewrite({ sessionID: "s", retry: true })).status).toBe("pending")
+    await flush()
+    expect(await service.getRewrite({ sessionID: "s" })).toMatchObject({ status: "ready", text: "rewrite 1" })
+  })
+
+  it("applies the gate to an on-demand rewrite that is not a retry", async () => {
+    const { service, answer } = setup(new Recorder(), { minChars: 50, enabled: false })
+    await answer("s", "m", "too short")
+    await service.setOverride({ enabled: true })
+    expect(await service.getRewrite({ sessionID: "s", messageID: "m" })).toMatchObject({ status: "skipped", reason: SHORT_REASON })
+  })
+
+  it("cancels the session's running rewrite when a newer short answer arrives", async () => {
+    const gated = new Gated()
+    const { service, answer } = setup(gated, { minChars: 50 })
+    await answer("s", "m1", LONG)
+    await flush()
+    await answer("s", "m2", "short")
+    await flush()
+    expect(gated.calls[0]?.request.signal.aborted).toBe(true)
+    gated.calls[0]?.gate.resolve("late")
+    await flush()
+    expect(await service.getRewrite({ sessionID: "s" })).toMatchObject({ status: "skipped", messageID: "m2" })
+  })
+})
+
+describe("Service prompt, label and failures", () => {
+  it("passes the built system prompt, with question and prompt file, and stores the label", async () => {
+    const recorder = new Recorder()
+    const { service, answer } = setup(recorder, { style: "tldr", language: "Esperanto", promptFile: "/p.txt" }, {
+      question: { find: async (sessionID, messageID) => `asked in ${sessionID}/${messageID}` },
+      readFile: async (path) => (path === "/p.txt" ? "Custom prompt.\n" : undefined),
+    })
+    await answer("s", "m", "The answer.")
+    await flush()
+    const request = recorder.requests[0]
+    expect(request?.text).toBe("The answer.")
+    expect(request?.system.startsWith("Custom prompt.\n\nThe text you are given")).toBe(true)
+    expect(request?.system).toContain('the user asked the assistant: "asked in s/m".')
+    expect(await service.getRewrite({ sessionID: "s" })).toMatchObject({
+      status: "ready",
+      label: labelFor("tldr", "Esperanto"),
+    })
+  })
+
+  it("falls back to the style prompt when the prompt file is unreadable and proceeds without a question", async () => {
+    const recorder = new Recorder()
+    const { answer } = setup(recorder, { style: "caveman", promptFile: "/missing" }, { question: { find: async () => undefined }, readFile: async () => undefined })
+    await answer("s", "m", "The answer.")
+    await flush()
+    expect(recorder.requests[0]?.system).toContain("caveman speak")
+    expect(recorder.requests[0]?.system).not.toContain("For context")
+  })
+
+  it("maps the new provider failures to user-facing reasons", async () => {
+    const recorder = new Recorder()
+    const { service, answer } = setup(recorder, { model: "gemma" })
+    const cases: Array<[ProviderError, string]> = [
+      [new ProviderError("model_missing", "x"), "the model gemma is not pulled; run: ollama pull gemma"],
+      [new ProviderError("truncated", "x"), "the rewrite hit the model's output limit"],
+      [new ProviderError("truncated", "x", "the message is longer than gemma's context window"), "the message is longer than gemma's context window"],
+      [new ProviderError("provider_error", "x"), "the provider returned an error"],
+    ]
+    for (const [index, [error, reason]] of cases.entries()) {
+      recorder.failWith = error
+      await answer("s", `m${index}`, "text")
+      await flush()
+      expect(await service.getRewrite({ sessionID: "s" })).toMatchObject({ status: "failed", reason })
+    }
+  })
+
+  it("skips an ollama rewrite until a model is set, then reschedules on the model override", async () => {
+    const recorder = new Recorder()
+    const { service, answer } = setup(recorder, { provider: "ollama" })
+    await answer("s", "m", "text")
+    await flush()
+    expect(await service.getRewrite({ sessionID: "s" })).toMatchObject({ status: "skipped", reason: NO_MODEL_REASON })
+    expect(service.counters.skippedNoModel).toBe(1)
+    expect(recorder.requests).toHaveLength(0)
+    expect((await service.getRewrite({ sessionID: "s", retry: true })).status).toBe("skipped")
+
+    await service.setOverride({ model: "gemma" })
+    await flush()
+    expect(recorder.requests).toHaveLength(1)
+    expect(recorder.requests[0]?.model).toBe("gemma")
+    expect(await service.getRewrite({ sessionID: "s" })).toMatchObject({ status: "ready", model: "gemma" })
+  })
+})
+
+describe("Service override changes", () => {
+  it("reschedules the newest message of every session when the style changes", async () => {
+    const recorder = new Recorder()
+    const { service, answer } = setup(recorder)
+    await answer("a", "a1", "first")
+    await flush()
+    await answer("a", "a2", "second")
+    await flush()
+    await answer("b", "b1", "third")
+    await flush()
+    expect(recorder.requests).toHaveLength(3)
+
+    await service.setOverride({ style: "5y" })
+    await flush()
+    await flush()
+    expect(recorder.requests).toHaveLength(5)
+    expect(recorder.requests.slice(3).map((request) => request.text).sort()).toEqual(["second", "third"])
+    expect(recorder.requests.slice(3).every((request) => request.system.includes("five-year-old"))).toBe(true)
+    expect(await service.getRewrite({ sessionID: "a" })).toMatchObject({ status: "ready", messageID: "a2", label: labelFor("5y") })
+    expect(await service.getRewrite({ sessionID: "a", messageID: "a1" })).toMatchObject({ status: "ready", text: "rewrite 1" })
+    expect(service.counters.rescheduled).toBe(2)
+  })
+
+  it("reschedules for language, model and reset, but not for enabled or unchanged values", async () => {
+    const recorder = new Recorder()
+    const { service, answer } = setup(recorder)
+    await answer("s", "m", "text")
+    await flush()
+    const count = () => recorder.requests.length
+    await service.setOverride({ language: "French" })
+    await flush()
+    expect(count()).toBe(2)
+    await service.setOverride({ language: "French" })
+    await flush()
+    expect(count()).toBe(2)
+    await service.setOverride({ model: "x" })
+    await flush()
+    expect(count()).toBe(3)
+    await service.setOverride({ enabled: true })
+    await flush()
+    expect(count()).toBe(3)
+    await service.resetOverrides()
+    await flush()
+    expect(count()).toBe(4)
+  })
+
+  it("clears an override with an empty string", async () => {
+    const { service } = setup(new Recorder(), { style: "tldr" })
+    await service.setOverride({ style: "caveman", language: "French", model: "x" })
+    expect(service.getState().settings).toMatchObject({ style: "caveman", language: "French", model: "x" })
+    const cleared = await service.setOverride({ style: "", language: "", model: "" })
+    expect(cleared.settings).toMatchObject({ style: "tldr", language: "", model: "stub" })
+    expect(cleared.provenance).toMatchObject({ style: "option", language: "default", model: "default" })
+  })
+
+  it("keeps the existing rewrite when the text is no longer available", async () => {
+    const recorder = new Recorder()
+    const kv = new MemoryKv()
+    const store = new Store(kv)
+    await store.putRewrite("s", "m", { status: "ready", text: "old", label: "old", provider: "stub", model: "stub", at: 1 })
+    const text = new BufferedTextSource()
+    const service = new Service({
+      store,
+      text,
+      options: { minChars: 0 },
+      provider: () => recorder,
+      publishRewrite: () => {},
+      publishState: () => {},
+    })
+    await service.init()
+    await service.setOverride({ style: "tldr" })
+    await flush()
+    expect(recorder.requests).toHaveLength(0)
+    expect(await service.getRewrite({ sessionID: "s" })).toMatchObject({ status: "ready", text: "old" })
+  })
+
+  it("does not reschedule while disabled", async () => {
+    const recorder = new Recorder()
+    const { service, answer } = setup(recorder)
+    await answer("s", "m", "text")
+    await flush()
+    await service.setOverride({ enabled: false })
+    await service.setOverride({ style: "tldr" })
+    await flush()
+    expect(recorder.requests).toHaveLength(1)
+  })
+
+  it("supersedes a running rewrite of the same message", async () => {
+    const gated = new Gated()
+    const { service, answer } = setup(gated)
+    await answer("s", "m", "text")
+    await flush()
+    await service.setOverride({ style: "tldr" })
+    await flush()
+    expect(gated.calls).toHaveLength(2)
+    expect(gated.calls[0]?.request.signal.aborted).toBe(true)
+    gated.calls[0]?.gate.resolve("stale rewrite")
+    gated.calls[1]?.gate.resolve("tldr rewrite")
+    await flush()
+    expect(await service.getRewrite({ sessionID: "s" })).toMatchObject({ status: "ready", text: "tldr rewrite" })
   })
 })

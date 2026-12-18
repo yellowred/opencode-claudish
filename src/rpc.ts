@@ -4,23 +4,36 @@ const emptyObject = { type: "object", additionalProperties: false } as const
 
 const source = { type: "string", enum: ["override", "option", "default"] } as const
 
+const settingProperties = {
+  enabled: { type: "boolean" },
+  provider: { type: "string", enum: ["stub", "ollama"] },
+  model: { type: "string" },
+  ollamaUrl: { type: "string" },
+  style: { type: "string", enum: ["", "tldr", "5y", "caveman"] },
+  language: { type: "string" },
+  minChars: { type: "number" },
+  promptFile: { type: "string" },
+  timeoutMs: { type: "number" },
+} as const
+
+const settingKeys = Object.keys(settingProperties) as Array<keyof typeof settingProperties>
+
 const stateSchema = {
   type: "object",
   properties: {
     settings: {
       type: "object",
-      properties: {
-        enabled: { type: "boolean" },
-        provider: { type: "string" },
-        model: { type: "string" },
-      },
-      required: ["enabled", "provider", "model"],
+      properties: settingProperties,
+      required: settingKeys,
       additionalProperties: false,
     },
     provenance: {
       type: "object",
-      properties: { enabled: source, provider: source, model: source },
-      required: ["enabled", "provider", "model"],
+      properties: Object.fromEntries(settingKeys.map((key) => [key, source])) as Record<
+        keyof typeof settingProperties,
+        typeof source
+      >,
+      required: settingKeys,
       additionalProperties: false,
     },
   },
@@ -48,7 +61,12 @@ export const Claudish = Rpc.define({
         properties: {
           patch: {
             type: "object",
-            properties: { enabled: { type: "boolean" } },
+            properties: {
+              enabled: { type: "boolean" },
+              style: settingProperties.style,
+              language: { type: "string" },
+              model: { type: "string" },
+            },
             additionalProperties: false,
           },
         },
@@ -81,6 +99,8 @@ export const Claudish = Rpc.define({
           text: { type: "string" },
           label: { type: "string" },
           reason: { type: "string" },
+          provider: { type: "string" },
+          model: { type: "string" },
           startedAt: { type: "number" },
         },
         required: ["status"],

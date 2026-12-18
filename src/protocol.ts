@@ -1,11 +1,41 @@
+import { isStyle, normalizeLanguage, type Style } from "./core/prompt.js"
+
 export type RewriteStatus = "none" | "pending" | "ready" | "skipped" | "failed"
+/** Reason of the skipped record stored for an answer below the prose threshold; `/claudish retry` overrides it. */
+export const SHORT_REASON = "the answer is short"
+
 export type SettingSource = "override" | "option" | "default"
+
+export type ProviderID = "stub" | "ollama"
+export const PROVIDER_IDS: readonly ProviderID[] = ["stub", "ollama"]
+
+export function isProviderID(value: unknown): value is ProviderID {
+  return typeof value === "string" && (PROVIDER_IDS as readonly string[]).includes(value)
+}
 
 export interface Settings {
   enabled: boolean
-  provider: string
+  provider: ProviderID
   model: string
+  ollamaUrl: string
+  style: Style | ""
+  language: string
+  minChars: number
+  promptFile: string
+  timeoutMs: number
 }
+
+export const SETTING_KEYS: ReadonlyArray<keyof Settings> = [
+  "enabled",
+  "provider",
+  "model",
+  "ollamaUrl",
+  "style",
+  "language",
+  "minChars",
+  "promptFile",
+  "timeoutMs",
+]
 
 export interface StateView {
   settings: Settings
@@ -18,13 +48,29 @@ export interface RewriteView {
   text?: string
   label?: string
   reason?: string
+  provider?: string
+  model?: string
   /** Epoch milliseconds when a pending rewrite started. */
   startedAt?: number
 }
 
+/** Stored overrides: an absent key falls through to the plugin option or default. */
 export interface Overrides {
   enabled?: boolean
+  style?: Style
+  language?: string
+  model?: string
 }
+
+/** An override patch: an empty string clears that override. */
+export interface OverridePatch {
+  enabled?: boolean
+  style?: Style | ""
+  language?: string
+  model?: string
+}
+
+const MODEL_NAME = /^[A-Za-z0-9:._/-]{0,128}$/
 
 const STATUSES: readonly string[] = ["none", "pending", "ready", "skipped", "failed"]
 const SOURCES: readonly string[] = ["override", "option", "default"]
@@ -54,16 +100,34 @@ export function parseGetRewriteInput(
   }
 }
 
-export function parseOverridePatch(input: unknown): Parsed<Overrides> {
+export function parseOverridePatch(input: unknown): Parsed<OverridePatch> {
   if (!isRecord(input)) return bad("input", "expected an object")
   const patch = input["patch"]
   if (!isRecord(patch)) return bad("patch", "expected an object")
   for (const key of Object.keys(patch)) {
-    if (key !== "enabled") return bad(`patch.${key}`, "unknown override")
+    if (key !== "enabled" && key !== "style" && key !== "language" && key !== "model")
+      return bad(`patch.${key}`, "unknown override")
   }
-  const enabled = patch["enabled"]
-  if (enabled !== undefined && typeof enabled !== "boolean") return bad("patch.enabled", "expected a boolean")
-  return { ok: true, value: enabled === undefined ? {} : { enabled } }
+  const value: OverridePatch = {}
+  const { enabled, style, language, model } = patch
+  if (enabled !== undefined) {
+    if (typeof enabled !== "boolean") return bad("patch.enabled", "expected a boolean")
+    value.enabled = enabled
+  }
+  if (style !== undefined) {
+    if (style !== "" && !isStyle(style)) return bad("patch.style", "expected one of tldr, 5y, caveman, or an empty string")
+    value.style = style
+  }
+  if (language !== undefined) {
+    if (typeof language !== "string") return bad("patch.language", "expected a string")
+    value.language = normalizeLanguage(language)
+  }
+  if (model !== undefined) {
+    if (typeof model !== "string" || !MODEL_NAME.test(model))
+      return bad("patch.model", "expected a model name (letters, digits and : . _ / -)")
+    value.model = model
+  }
+  return { ok: true, value }
 }
 
 function optionalString(record: Record<string, unknown>, key: string): string | undefined {
@@ -79,10 +143,14 @@ export function parseRewriteView(value: unknown): RewriteView {
   const text = optionalString(value, "text")
   const label = optionalString(value, "label")
   const reason = optionalString(value, "reason")
+  const provider = optionalString(value, "provider")
+  const model = optionalString(value, "model")
   if (messageID !== undefined) view.messageID = messageID
   if (text !== undefined) view.text = text
   if (label !== undefined) view.label = label
   if (reason !== undefined) view.reason = reason
+  if (provider !== undefined) view.provider = provider
+  if (model !== undefined) view.model = model
   if (typeof value["startedAt"] === "number") view.startedAt = value["startedAt"]
   return view
 }
@@ -92,18 +160,27 @@ export function parseStateView(value: unknown): StateView | undefined {
   const settings = value["settings"]
   const provenance = value["provenance"]
   if (!isRecord(settings) || !isRecord(provenance)) return undefined
-  const { enabled, provider, model } = settings
-  if (typeof enabled !== "boolean" || typeof provider !== "string" || typeof model !== "string") return undefined
-  const source = (key: string): SettingSource | undefined => {
+  const { enabled, provider, model, ollamaUrl, style, language, minChars, promptFile, timeoutMs } = settings
+  if (
+    typeof enabled !== "boolean" ||
+    !isProviderID(provider) ||
+    typeof model !== "string" ||
+    typeof ollamaUrl !== "string" ||
+    !(style === "" || isStyle(style)) ||
+    typeof language !== "string" ||
+    typeof minChars !== "number" ||
+    typeof promptFile !== "string" ||
+    typeof timeoutMs !== "number"
+  )
+    return undefined
+  const sources: Partial<Record<keyof Settings, SettingSource>> = {}
+  for (const key of SETTING_KEYS) {
     const item = provenance[key]
-    return typeof item === "string" && SOURCES.includes(item) ? (item as SettingSource) : undefined
+    if (typeof item !== "string" || !SOURCES.includes(item)) return undefined
+    sources[key] = item as SettingSource
   }
-  const enabledSource = source("enabled")
-  const providerSource = source("provider")
-  const modelSource = source("model")
-  if (!enabledSource || !providerSource || !modelSource) return undefined
   return {
-    settings: { enabled, provider, model },
-    provenance: { enabled: enabledSource, provider: providerSource, model: modelSource },
+    settings: { enabled, provider, model, ollamaUrl, style, language, minChars, promptFile, timeoutMs },
+    provenance: sources as StateView["provenance"],
   }
 }
