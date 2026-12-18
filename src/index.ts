@@ -55,9 +55,10 @@ export default Plugin.define({
       log,
     })
     await service.init()
+    service.startPolling()
 
     const registration = await ctx.rpc.register(Claudish, {
-      getState: async () => service.getState(),
+      getState: async () => service.getFreshState(),
       setOverride: async (input, rpc) => {
         const parsed = parseOverridePatch(input)
         if (!parsed.ok) return rpc.error("invalid_argument", parsed.message, { field: parsed.field })

@@ -24,6 +24,19 @@ export interface StoredRewrite {
   at: number
 }
 
+export type OverridesRead = { kind: "value"; overrides: Overrides } | { kind: "absent" } | { kind: "failed" }
+
+export function parseOverrides(value: unknown): Overrides {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return {}
+  const { enabled, style, language, model } = value as Record<string, unknown>
+  return {
+    ...(typeof enabled === "boolean" ? { enabled } : {}),
+    ...(isStyle(style) ? { style } : {}),
+    ...(typeof language === "string" && language !== "" ? { language } : {}),
+    ...(typeof model === "string" && model !== "" ? { model } : {}),
+  }
+}
+
 /** The newest rewritten message of a session and, once claimed, the location that owns the session. */
 export interface LatestPointer {
   messageID: string
@@ -85,24 +98,44 @@ export class Store {
     return typeof directory === "string" && directory.length > 0 ? { messageID, directory } : { messageID }
   }
 
-  async getOverrides(): Promise<Overrides> {
-    const value = await this.read(keys.overrides)
-    if (typeof value !== "object" || value === null || Array.isArray(value)) return {}
-    const { enabled, style, language, model } = value
-    return {
-      ...(typeof enabled === "boolean" ? { enabled } : {}),
-      ...(isStyle(style) ? { style } : {}),
-      ...(typeof language === "string" && language !== "" ? { language } : {}),
-      ...(typeof model === "string" && model !== "" ? { model } : {}),
+  /**
+   * Reads the shared overrides straight from durable storage. A failed read is distinct from an absent
+   * key: absent means every override was cleared, failed means nothing is known.
+   */
+  async readOverrides(): Promise<OverridesRead> {
+    let value: Json | undefined
+    try {
+      value = await this.kv.get(keys.overrides)
+    } catch (error) {
+      this.warn("read", error)
+      return { kind: "failed" }
+    }
+    if (value === undefined || value === null) return { kind: "absent" }
+    return { kind: "value", overrides: parseOverrides(value) }
+  }
+
+  /**
+   * Overrides bypass the in-memory fallback: a value served from memory would mask later durable
+   * changes made through another location, so the service tracks unpersisted changes itself.
+   */
+  async putOverrides(overrides: Overrides): Promise<boolean> {
+    try {
+      await this.kv.set(keys.overrides, { ...overrides })
+      return true
+    } catch (error) {
+      this.warn("write", error)
+      return false
     }
   }
 
-  async putOverrides(overrides: Overrides): Promise<void> {
-    await this.write(keys.overrides, { ...overrides })
-  }
-
-  async clearOverrides(): Promise<void> {
-    await this.erase(keys.overrides)
+  async clearOverrides(): Promise<boolean> {
+    try {
+      await this.kv.remove(keys.overrides)
+      return true
+    } catch (error) {
+      this.warn("remove", error)
+      return false
+    }
   }
 
   async clearSession(sessionID: string): Promise<void> {

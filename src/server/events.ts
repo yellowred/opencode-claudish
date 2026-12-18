@@ -1,3 +1,6 @@
+/** The rpc event another location's instance publishes after its state changed. */
+export const REMOTE_STATE_EVENT = "rpc.claudish.stateUpdated"
+
 export const SUBSCRIBED_EVENT_TYPES = [
   "session.step.ended",
   "session.step.failed",
@@ -5,6 +8,7 @@ export const SUBSCRIBED_EVENT_TYPES = [
   "session.deleted",
   "session.revert.committed",
   "session.execution.interrupted",
+  REMOTE_STATE_EVENT,
 ] as const
 
 export interface RawEvent {

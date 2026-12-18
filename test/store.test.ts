@@ -14,7 +14,7 @@ describe("Store", () => {
     expect(keys.latest("ses_1")).toBe("session/ses_1/latest")
     expect(await store.getLatestPointer("ses_1")).toEqual({ messageID: "msg_1" })
     expect(await store.getRewrite("ses_1", "msg_1")).toEqual(record)
-    expect(await store.getOverrides()).toEqual({ enabled: false })
+    expect(await store.readOverrides()).toEqual({ kind: "value", overrides: { enabled: false } })
   })
 
   it("rejects stored values of the wrong shape", async () => {
@@ -23,7 +23,7 @@ describe("Store", () => {
     kv.data.set("overrides", { enabled: "yes" })
     const store = new Store(kv)
     expect(await store.getRewrite("s", "m")).toBeUndefined()
-    expect(await store.getOverrides()).toEqual({})
+    expect(await store.readOverrides()).toEqual({ kind: "value", overrides: {} })
   })
 
   it("serves from memory after a failed write and logs once", async () => {
@@ -40,15 +40,27 @@ describe("Store", () => {
     expect(logs[0]).toContain("disk full")
   })
 
-  it("prefers durable storage again once a write succeeds", async () => {
+  it("never serves overrides from memory: a failed write reports false and leaves storage as it was", async () => {
     const kv = new MemoryKv()
     const store = new Store(kv)
     kv.failWrites = true
-    await store.putOverrides({ enabled: false })
+    expect(await store.putOverrides({ enabled: false })).toBe(false)
+    expect(await store.readOverrides()).toEqual({ kind: "absent" })
     kv.failWrites = false
-    await store.putOverrides({ enabled: true })
-    expect(kv.data.get("overrides")).toEqual({ enabled: true })
-    expect(await store.getOverrides()).toEqual({ enabled: true })
+    expect(await store.putOverrides({ enabled: true })).toBe(true)
+    expect(await store.readOverrides()).toEqual({ kind: "value", overrides: { enabled: true } })
+    expect(await store.clearOverrides()).toBe(true)
+    expect(await store.readOverrides()).toEqual({ kind: "absent" })
+  })
+
+  it("tells a failed override read from an absent key", async () => {
+    const kv = new MemoryKv()
+    const store = new Store(kv)
+    expect(await store.readOverrides()).toEqual({ kind: "absent" })
+    kv.get = async () => {
+      throw new Error("unreadable")
+    }
+    expect(await store.readOverrides()).toEqual({ kind: "failed" })
   })
 
   it("clears one session's records and pointer, leaving others", async () => {
@@ -75,9 +87,9 @@ describe("Store", () => {
     const kv = new MemoryKv()
     const store = new Store(kv)
     await store.putOverrides({ enabled: true, style: "caveman", language: "Esperanto", model: "m" })
-    expect(await store.getOverrides()).toEqual({ enabled: true, style: "caveman", language: "Esperanto", model: "m" })
+    expect(await store.readOverrides()).toEqual({ kind: "value", overrides: { enabled: true, style: "caveman", language: "Esperanto", model: "m" } })
     kv.data.set("overrides", { style: "formal", language: "", model: 3 })
-    expect(await store.getOverrides()).toEqual({})
+    expect(await store.readOverrides()).toEqual({ kind: "value", overrides: {} })
   })
 
   it("stores the owner's directory with the pointer and still reads a legacy string pointer", async () => {

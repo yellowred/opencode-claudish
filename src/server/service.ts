@@ -2,7 +2,7 @@ import { labelFor } from "../core/labels.js"
 import { passesGate } from "../core/prose.js"
 import { buildSystemPrompt } from "../core/prompt.js"
 import { SHORT_REASON, type OverridePatch, Overrides, RewriteStatus, RewriteView, Settings, StateView } from "../protocol.js"
-import { Deduper, isUsableFinish, normalizeEvent, TOOL_CALLS_FINISH, type NormalizedEvent, type RawEvent } from "./events.js"
+import { Deduper, isUsableFinish, normalizeEvent, REMOTE_STATE_EVENT, TOOL_CALLS_FINISH, type NormalizedEvent, type RawEvent } from "./events.js"
 import { ProviderError, type ProviderErrorKind, type RewriteProvider } from "./provider.js"
 import type { QuestionSource } from "./question.js"
 import { Scheduler } from "./scheduler.js"
@@ -28,6 +28,43 @@ export interface ServiceDeps {
   scheduler?: Scheduler
   /** This plugin instance's directory; events stamped with another location are ignored. */
   location?: string
+  /** Schedules a one-shot callback and returns its canceller; the override poll runs on it. */
+  after?: (callback: () => void, ms: number) => () => void
+}
+
+/** How often each instance re-reads the overrides that every location shares. */
+export const OVERRIDE_POLL_MS = 5000
+
+function defaultAfter(callback: () => void, ms: number): () => void {
+  const timer = setTimeout(callback, ms)
+  timer.unref?.()
+  return () => clearTimeout(timer)
+}
+
+/** An unpersisted local change, replayed on top of the stored value once storage recovers. */
+type OverrideChange = OverridePatch | "reset"
+
+function applyChange(base: Overrides, change: OverrideChange): Overrides {
+  if (change === "reset") return {}
+  const next: Overrides = { ...base }
+  if (change.enabled !== undefined) next.enabled = change.enabled
+  if (change.style !== undefined) {
+    if (change.style === "") delete next.style
+    else next.style = change.style
+  }
+  if (change.language !== undefined) {
+    if (change.language === "") delete next.language
+    else next.language = change.language
+  }
+  if (change.model !== undefined) {
+    if (change.model === "") delete next.model
+    else next.model = change.model
+  }
+  return next
+}
+
+function sameOverrides(a: Overrides, b: Overrides): boolean {
+  return JSON.stringify([a.enabled, a.style, a.language, a.model]) === JSON.stringify([b.enabled, b.style, b.language, b.model])
 }
 
 interface Pending {
@@ -58,6 +95,16 @@ export interface Counters {
   rescheduleNoText: number
   /** Rescheduling passed over a session that changed, or a pass that a newer one replaced, while it waited on storage. */
   rescheduleStale: number
+  /** An override read failed; the cached overrides were kept. */
+  overridesRefreshFailed: number
+  /** A change made through another location was adopted. */
+  overridesAdopted: number
+  /** A local override change could not be persisted and is applied locally only. */
+  overridesPersistFailed: number
+  /** A refresh was triggered by another location's state event. */
+  overridesEventRefreshes: number
+  /** A state event stamped with this location (or none), ignored on receipt. */
+  stateEventsIgnored: number
   discardedStale: number
 }
 
@@ -105,6 +152,11 @@ export class Service {
     rescheduleNotOwner: 0,
     rescheduleNoText: 0,
     rescheduleStale: 0,
+    overridesRefreshFailed: 0,
+    overridesAdopted: 0,
+    overridesPersistFailed: 0,
+    overridesEventRefreshes: 0,
+    stateEventsIgnored: 0,
     discardedStale: 0,
   }
 
@@ -115,6 +167,12 @@ export class Service {
   private readonly latestInMemory = new Map<string, string>()
   private readonly generations = new Map<string, number>()
   private overrides: Overrides = {}
+  /** Serializes every read and write of the shared overrides key. */
+  private overridesChain: Promise<void> = Promise.resolve()
+  private queuedRefresh: Promise<void> | undefined
+  private unpersisted: OverrideChange[] = []
+  private cancelPoll: (() => void) | undefined
+  private disposed = false
   private epoch = 0
   private jobSeq = 0
   private rescheduleSeq = 0
@@ -129,10 +187,29 @@ export class Service {
   }
 
   async init(): Promise<void> {
-    this.overrides = await this.store.getOverrides()
+    const read = await this.store.readOverrides()
+    if (read.kind === "value") this.overrides = read.overrides
+    else if (read.kind === "failed") this.counters.overridesRefreshFailed++
+  }
+
+  /** Starts the non-overlapping poll that picks up overrides changed through another location. */
+  startPolling(): void {
+    if (this.cancelPoll || this.disposed) return
+    const after = this.deps.after ?? defaultAfter
+    const tick = (): void => {
+      this.cancelPoll = after(() => {
+        void this.refreshOverrides().finally(() => {
+          if (!this.disposed) tick()
+        })
+      }, OVERRIDE_POLL_MS)
+    }
+    tick()
   }
 
   dispose(): void {
+    this.disposed = true
+    this.cancelPoll?.()
+    this.cancelPoll = undefined
     this.scheduler.close()
     this.pending.clear()
   }
@@ -141,40 +218,107 @@ export class Service {
     return resolveSettings(this.overrides, this.deps.options)
   }
 
-  async setOverride(patch: OverridePatch): Promise<StateView> {
-    const before = this.getState().settings
-    const next: Overrides = { ...this.overrides }
-    if (patch.enabled !== undefined) next.enabled = patch.enabled
-    if (patch.style !== undefined) {
-      if (patch.style === "") delete next.style
-      else next.style = patch.style
-    }
-    if (patch.language !== undefined) {
-      if (patch.language === "") delete next.language
-      else next.language = patch.language
-    }
-    if (patch.model !== undefined) {
-      if (patch.model === "") delete next.model
-      else next.model = patch.model
-    }
-    this.overrides = next
-    await this.store.putOverrides(this.overrides)
-    await this.afterStateChange(before)
+  /** The state after a fresh read of the shared overrides. */
+  async getFreshState(): Promise<StateView> {
+    await this.refreshOverrides()
     return this.getState()
   }
 
-  async resetOverrides(): Promise<StateView> {
-    const before = this.getState().settings
-    this.overrides = {}
-    await this.store.clearOverrides()
-    await this.afterStateChange(before)
-    return this.getState()
+  setOverride(patch: OverridePatch): Promise<StateView> {
+    return this.change(patch)
+  }
+
+  resetOverrides(): Promise<StateView> {
+    return this.change("reset")
+  }
+
+  /**
+   * Re-reads the shared overrides and adopts what is stored. Never rejects. A refresh already queued
+   * behind the running operation serves every caller that arrives before it starts.
+   */
+  refreshOverrides(): Promise<void> {
+    if (this.queuedRefresh) return this.queuedRefresh
+    const run = this.enqueueOverrides(async () => {
+      this.queuedRefresh = undefined
+      const stored = await this.readStored()
+      if (!stored) return
+      const wanted = this.withUnpersisted(stored)
+      if (this.unpersisted.length > 0 && (await this.persist(wanted))) this.unpersisted = []
+      this.adopt(wanted, "remote")
+    }).catch((error: unknown) => this.log(`claudish: refreshing overrides failed: ${errorMessage(error)}`))
+    this.queuedRefresh = run
+    return run
+  }
+
+  private enqueueOverrides<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.overridesChain.then(operation)
+    this.overridesChain = result.then(
+      () => undefined,
+      () => undefined,
+    )
+    return result
+  }
+
+  /** The stored overrides, or undefined (counted) when the read failed and the cache must stand. */
+  private async readStored(): Promise<Overrides | undefined> {
+    const read = await this.store.readOverrides()
+    if (read.kind === "failed") {
+      this.counters.overridesRefreshFailed++
+      return undefined
+    }
+    return read.kind === "value" ? read.overrides : {}
+  }
+
+  private withUnpersisted(stored: Overrides): Overrides {
+    return this.unpersisted.reduce<Overrides>((base, change) => applyChange(base, change), stored)
+  }
+
+  private persist(overrides: Overrides): Promise<boolean> {
+    return Object.keys(overrides).length === 0 ? this.store.clearOverrides() : this.store.putOverrides(overrides)
+  }
+
+  /** Merges the change into the stored snapshot, writes it, then applies it locally. */
+  private change(change: OverrideChange): Promise<StateView> {
+    return this.enqueueOverrides(async () => {
+      const stored = await this.readStored()
+      const base = stored === undefined ? this.overrides : this.withUnpersisted(stored)
+      const next = applyChange(base, change)
+      if (await this.persist(next)) {
+        this.unpersisted = []
+      } else {
+        this.counters.overridesPersistFailed++
+        if (this.unpersisted.length === 0) this.log("claudish: overrides could not be saved; applied for this session only until storage recovers")
+        this.unpersisted = change === "reset" ? ["reset"] : [...this.unpersisted, change]
+      }
+      this.adopt(next, "local")
+      return this.getState()
+    })
+  }
+
+  /** Makes `next` the cached overrides and applies the consequences of the effective change. */
+  private adopt(next: Overrides, origin: "local" | "remote"): void {
+    if (sameOverrides(this.overrides, next)) return
+    // No await between the comparison above and the assignment below: a concurrent adoption cannot interleave.
+    const before = this.getState()
+    this.overrides = next
+    const after = this.getState()
+    if (origin === "remote") this.counters.overridesAdopted++
+    this.afterStateChange(before, after)
   }
 
   async handleEvent(raw: RawEvent): Promise<void> {
     // Every location's plugin instance receives every location's events; without this filter
     // each instance would rewrite the same message.
     const directory = raw.location?.directory
+    if (raw.type === REMOTE_STATE_EVENT) {
+      // Another location's change reaches this instance sooner than the poll would; our own is already applied.
+      if (directory === undefined || directory === this.deps.location) {
+        this.counters.stateEventsIgnored++
+        return
+      }
+      this.counters.overridesEventRefreshes++
+      return this.refreshOverrides()
+    }
     if (this.deps.location !== undefined && directory !== undefined && directory !== this.deps.location) {
       this.counters.skippedOtherLocation++
       return
@@ -234,11 +378,11 @@ export class Service {
     return own !== undefined && pointer?.directory !== undefined && pointer.directory !== own
   }
 
-  private async afterStateChange(before: Settings): Promise<void> {
-    const after = this.getState().settings
-    if (before.enabled && !after.enabled) this.abortAll()
-    await this.safely(() => this.deps.publishState())
-    if (after.enabled && rewriteKey(before) !== rewriteKey(after)) {
+  private afterStateChange(before: StateView, after: StateView): void {
+    if (before.settings.enabled && !after.settings.enabled) this.abortAll()
+    // Not awaited: a subscriber's reaction may refresh through the override chain this call runs inside.
+    if (JSON.stringify(before) !== JSON.stringify(after)) void this.safely(() => this.deps.publishState())
+    if (after.settings.enabled && rewriteKey(before.settings) !== rewriteKey(after.settings)) {
       void this.rescheduleLatest().catch((error: unknown) => this.log(`claudish: rescheduling failed: ${errorMessage(error)}`))
     }
   }
@@ -335,6 +479,7 @@ export class Service {
       this.counters.skippedFinish++
       return
     }
+    await this.refreshOverrides()
     if (!this.getState().settings.enabled) {
       this.counters.skippedDisabled++
       return

@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest"
 import { SHORT_REASON, type RewriteStatus } from "../src/protocol.js"
 import { labelFor } from "../src/core/labels.js"
 import { ProviderError, STUB_PREFIX, StubProvider, type RewriteProvider, type RewriteRequest } from "../src/server/provider.js"
-import { NO_MODEL_REASON, NOT_OWNER_REASON, Service, type ServiceDeps } from "../src/server/service.js"
+import { REMOTE_STATE_EVENT } from "../src/server/events.js"
+import { NO_MODEL_REASON, NOT_OWNER_REASON, OVERRIDE_POLL_MS, Service, type ServiceDeps } from "../src/server/service.js"
 import { Store } from "../src/server/store.js"
 import { BufferedTextSource, type TextSource } from "../src/server/text.js"
 import { deferred, flush, MemoryKv, stepEnded, textEnded, type Deferred } from "./helpers.js"
@@ -891,5 +892,294 @@ describe("Service session ownership", () => {
     expect(recorder.requests.map((request) => request.text)).toEqual(["second"])
     expect(a.service.counters.rescheduleStale).toBe(1)
     expect(await a.service.getRewrite({ sessionID: "s" })).toMatchObject({ messageID: "m2" })
+  })
+})
+
+describe("Service override propagation", () => {
+  const A = "/work/a"
+  const B = "/work/b"
+  const at = (directory: string, event: { type: string; data?: unknown }) => ({ ...event, location: { directory } })
+
+  /** A timer the test fires by hand. */
+  function manualTimer() {
+    const callbacks: Array<() => void> = []
+    return {
+      after: (callback: () => void, ms: number) => {
+        expect(ms).toBe(OVERRIDE_POLL_MS)
+        callbacks.push(callback)
+        return () => {
+          const index = callbacks.indexOf(callback)
+          if (index >= 0) callbacks.splice(index, 1)
+        }
+      },
+      fire: async () => {
+        callbacks.shift()?.()
+        await flush()
+      },
+      pending: () => callbacks.length,
+    }
+  }
+
+  async function peer(kv: MemoryKv, location: string, provider: RewriteProvider, extra: Partial<ServiceDeps> = {}) {
+    const buffered = new BufferedTextSource()
+    const timer = manualTimer()
+    const stateEvents: number[] = []
+    const service = new Service({
+      store: new Store(kv),
+      text: buffered,
+      feed: buffered,
+      options: { minChars: 0 },
+      location,
+      provider: () => provider,
+      publishRewrite: () => {},
+      publishState: () => void stateEvents.push(1),
+      now: () => 1000,
+      after: timer.after,
+      ...extra,
+    })
+    await service.init()
+    const answer = async (sessionID: string, messageID: string, body: string) => {
+      await service.handleEvent(at(location, textEnded(sessionID, messageID, 0, body)))
+      await service.handleEvent(at(location, stepEnded(sessionID, messageID)))
+      await flush()
+    }
+    return { service, answer, timer, stateEvents, buffered }
+  }
+
+  it("applies a style set through another location to the next step without a restart", async () => {
+    const kv = new MemoryKv()
+    const a = await peer(kv, A, new Recorder())
+    const recorder = new Recorder()
+    const b = await peer(kv, B, recorder)
+    await a.service.setOverride({ style: "5y" })
+    await b.answer("s", "m", "text")
+    expect(recorder.requests[0]?.system).toContain("five-year-old")
+    expect(b.service.getState().provenance.style).toBe("override")
+  })
+
+  it("keeps both instances' changes when they write different overrides", async () => {
+    const kv = new MemoryKv()
+    const a = await peer(kv, A, new Recorder())
+    const b = await peer(kv, B, new Recorder())
+    await a.service.setOverride({ style: "5y" })
+    await b.service.setOverride({ language: "French" })
+    expect(kv.data.get("overrides")).toEqual({ style: "5y", language: "French" })
+    expect(b.service.getState().settings).toMatchObject({ style: "5y", language: "French" })
+  })
+
+  it("aborts a running job when another location disables claudish and this one polls", async () => {
+    const kv = new MemoryKv()
+    const gated = new Gated()
+    const a = await peer(kv, A, new Recorder())
+    const b = await peer(kv, B, gated)
+    b.service.startPolling()
+    await b.answer("s", "m", "text")
+    expect(gated.calls).toHaveLength(1)
+    await a.service.setOverride({ enabled: false })
+    expect(gated.calls[0]?.request.signal.aborted).toBe(false)
+    await b.timer.fire()
+    expect(gated.calls[0]?.request.signal.aborted).toBe(true)
+    expect(b.service.getState().settings.enabled).toBe(false)
+    expect(b.timer.pending()).toBe(1)
+  })
+
+  it("publishes a state update once for an adopted change and nothing for an unchanged refresh", async () => {
+    const kv = new MemoryKv()
+    const a = await peer(kv, A, new Recorder())
+    const b = await peer(kv, B, new Recorder())
+    await a.service.setOverride({ model: "other" })
+    await b.service.refreshOverrides()
+    expect(b.stateEvents).toHaveLength(1)
+    await b.service.refreshOverrides()
+    await b.service.getFreshState()
+    expect(b.stateEvents).toHaveLength(1)
+    expect(b.service.counters.overridesAdopted).toBe(1)
+  })
+
+  it("reschedules owned sessions when an adopted change alters the rewrite", async () => {
+    const kv = new MemoryKv()
+    const a = await peer(kv, A, new Recorder())
+    const recorder = new Recorder()
+    const b = await peer(kv, B, recorder)
+    await b.answer("s", "m", "text")
+    await a.service.setOverride({ language: "French" })
+    await b.service.refreshOverrides()
+    await flush()
+    expect(recorder.requests).toHaveLength(2)
+    expect(recorder.requests[1]?.system).toContain("French")
+  })
+
+  it("admits with the cached overrides when the override read throws", async () => {
+    const kv = new MemoryKv()
+    const recorder = new Recorder()
+    const b = await peer(kv, B, recorder)
+    await b.service.setOverride({ style: "caveman" })
+    const get = kv.get.bind(kv)
+    kv.get = async (key) => {
+      if (key === "overrides") throw new Error("storage hiccup")
+      return get(key)
+    }
+    await b.answer("s", "m", "text")
+    expect(recorder.requests).toHaveLength(1)
+    expect(recorder.requests[0]?.system).toContain("caveman speak")
+    expect(b.service.counters.overridesRefreshFailed).toBeGreaterThanOrEqual(1)
+    expect(b.service.getState().settings.style).toBe("caveman")
+    expect(b.stateEvents).toHaveLength(1)
+  })
+
+  it("does not let a slow old read overwrite a newer local write", async () => {
+    const kv = new MemoryKv()
+    const b = await peer(kv, B, new Recorder())
+    const gate = deferred<void>()
+    const get = kv.get.bind(kv)
+    let slow = true
+    kv.get = async (key) => {
+      if (key === "overrides" && slow) {
+        slow = false
+        const value = await get(key)
+        await gate.promise
+        return value
+      }
+      return get(key)
+    }
+    const refreshing = b.service.refreshOverrides()
+    await flush()
+    const writing = b.service.setOverride({ style: "tldr" })
+    await flush()
+    gate.resolve()
+    await Promise.all([refreshing, writing])
+    expect(b.service.getState().settings.style).toBe("tldr")
+    expect(kv.data.get("overrides")).toEqual({ style: "tldr" })
+    await b.service.refreshOverrides()
+    expect(b.service.getState().settings.style).toBe("tldr")
+  })
+
+  it("coalesces refreshes that wait behind the running operation", async () => {
+    const kv = new MemoryKv()
+    const b = await peer(kv, B, new Recorder())
+    let reads = 0
+    const gate = deferred<void>()
+    const get = kv.get.bind(kv)
+    kv.get = async (key) => {
+      if (key === "overrides") {
+        reads++
+        if (reads === 1) await gate.promise
+      }
+      return get(key)
+    }
+    const first = b.service.refreshOverrides()
+    await flush()
+    const second = b.service.refreshOverrides()
+    const third = b.service.refreshOverrides()
+    expect(third).toBe(second)
+    gate.resolve()
+    await Promise.all([first, second, third])
+    expect(reads).toBe(2)
+  })
+
+  it("applies a change locally when the write fails and persists it, with later remote changes, on recovery", async () => {
+    const kv = new MemoryKv()
+    const logs: string[] = []
+    const a = await peer(kv, A, new Recorder(), { log: (message) => void logs.push(message) })
+    const b = await peer(kv, B, new Recorder())
+    kv.failWrites = true
+    const state = await a.service.setOverride({ style: "5y" })
+    expect(state.settings.style).toBe("5y")
+    expect(a.service.counters.overridesPersistFailed).toBe(1)
+    expect(kv.data.has("overrides")).toBe(false)
+    expect(logs.filter((message) => message.includes("could not be saved"))).toHaveLength(1)
+
+    kv.failWrites = false
+    await b.service.setOverride({ language: "French" })
+    await a.service.refreshOverrides()
+    expect(kv.data.get("overrides")).toEqual({ style: "5y", language: "French" })
+    expect(a.service.getState().settings).toMatchObject({ style: "5y", language: "French" })
+    await b.service.refreshOverrides()
+    expect(b.service.getState().settings.style).toBe("5y")
+  })
+
+  it("lets a later remote change through once an unpersisted local reset has been written", async () => {
+    const kv = new MemoryKv()
+    const a = await peer(kv, A, new Recorder())
+    const b = await peer(kv, B, new Recorder())
+    await a.service.setOverride({ style: "5y" })
+    kv.failWrites = true
+    await a.service.resetOverrides()
+    expect(a.service.getState().settings.style).toBe("")
+    kv.failWrites = false
+    await a.service.refreshOverrides()
+    expect(kv.data.has("overrides")).toBe(false)
+    await b.service.setOverride({ style: "tldr" })
+    await a.service.refreshOverrides()
+    expect(a.service.getState().settings.style).toBe("tldr")
+  })
+
+  it("refreshes on another location's state event and ignores its own", async () => {
+    const kv = new MemoryKv()
+    const a = await peer(kv, A, new Recorder())
+    const b = await peer(kv, B, new Recorder())
+    await a.service.setOverride({ style: "caveman" })
+    await b.service.handleEvent(at(B, { type: REMOTE_STATE_EVENT, data: {} }))
+    expect(b.service.getState().settings.style).toBe("")
+    expect(b.service.counters.stateEventsIgnored).toBe(1)
+    await b.service.handleEvent(at(A, { type: REMOTE_STATE_EVENT, data: {} }))
+    expect(b.service.getState().settings.style).toBe("caveman")
+    expect(b.service.counters.overridesEventRefreshes).toBe(1)
+  })
+
+  it("cannot loop when each instance's state event triggers the other's refresh", async () => {
+    const kv = new MemoryKv()
+    let a!: Awaited<ReturnType<typeof peer>>
+    let b!: Awaited<ReturnType<typeof peer>>
+    a = await peer(kv, A, new Recorder(), { publishState: async () => void (await b.service.handleEvent(at(A, { type: REMOTE_STATE_EVENT, data: {} }))) })
+    b = await peer(kv, B, new Recorder(), { publishState: async () => void (await a.service.handleEvent(at(B, { type: REMOTE_STATE_EVENT, data: {} }))) })
+    await a.service.setOverride({ style: "tldr" })
+    await flush()
+    await flush()
+    expect(b.service.getState().settings.style).toBe("tldr")
+    expect(a.service.counters.overridesAdopted).toBe(0)
+    expect(b.service.counters.overridesAdopted).toBe(1)
+    expect(b.service.counters.overridesEventRefreshes).toBe(1)
+    expect(a.service.counters.overridesEventRefreshes).toBe(1)
+  })
+
+  it("polls without overlapping, and stops when disposed", async () => {
+    const kv = new MemoryKv()
+    const b = await peer(kv, B, new Recorder())
+    const gate = deferred<void>()
+    const get = kv.get.bind(kv)
+    let hold = true
+    kv.get = async (key) => {
+      if (key === "overrides" && hold) {
+        hold = false
+        await gate.promise
+      }
+      return get(key)
+    }
+    b.service.startPolling()
+    b.service.startPolling()
+    expect(b.timer.pending()).toBe(1)
+    await b.timer.fire()
+    expect(b.timer.pending()).toBe(0)
+    gate.resolve()
+    await flush()
+    expect(b.timer.pending()).toBe(1)
+    b.service.dispose()
+    expect(b.timer.pending()).toBe(0)
+  })
+
+  it("does not re-read the overrides for text or cleanup events", async () => {
+    const kv = new MemoryKv()
+    const b = await peer(kv, B, new Recorder())
+    let reads = 0
+    const get = kv.get.bind(kv)
+    kv.get = async (key) => {
+      if (key === "overrides") reads++
+      return get(key)
+    }
+    await b.service.handleEvent(at(B, textEnded("s", "m", 0, "text")))
+    await b.service.handleEvent(at(B, { type: "session.execution.interrupted", data: { sessionID: "s" } }))
+    await b.service.handleEvent(at(B, { type: "session.deleted", data: { sessionID: "s" } }))
+    expect(reads).toBe(0)
   })
 })
