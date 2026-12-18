@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import { keys, Store, type StoredRewrite } from "../src/server/store.js"
 import { MemoryKv } from "./helpers.js"
 
-const record: StoredRewrite = { status: "ready", text: "hi", label: "stub", provider: "stub", model: "stub", at: 1 }
+const record: StoredRewrite = { status: "ready", text: "hi", label: "label", provider: "stub", model: "stub", at: 1 }
 
 describe("Store", () => {
   it("uses the documented key layout", async () => {
@@ -69,5 +69,31 @@ describe("Store", () => {
     }
     const store = new Store(kv)
     expect(await store.getLatest("s")).toBeUndefined()
+  })
+
+  it("round-trips the rewrite overrides and drops invalid stored ones", async () => {
+    const kv = new MemoryKv()
+    const store = new Store(kv)
+    await store.putOverrides({ enabled: true, style: "caveman", language: "Esperanto", model: "m" })
+    expect(await store.getOverrides()).toEqual({ enabled: true, style: "caveman", language: "Esperanto", model: "m" })
+    kv.data.set("overrides", { style: "formal", language: "", model: 3 })
+    expect(await store.getOverrides()).toEqual({})
+  })
+
+  it("lists every session's latest pointer, including ones held in memory", async () => {
+    const kv = new MemoryKv()
+    const store = new Store(kv)
+    await store.putRewrite("a", "ma", record)
+    kv.failWrites = true
+    await store.putRewrite("b", "mb", record)
+    expect(Object.fromEntries(await store.latestPointers())).toEqual({ a: "ma", b: "mb" })
+  })
+
+  it("deletes one record and keeps the latest pointer", async () => {
+    const store = new Store(new MemoryKv())
+    await store.putRewrite("s", "m", record)
+    await store.deleteRewrite("s", "m")
+    expect(await store.getRewrite("s", "m")).toBeUndefined()
+    expect(await store.getLatest("s")).toBe("m")
   })
 })

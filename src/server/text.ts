@@ -157,6 +157,8 @@ export interface ContextMessage {
   readonly id: string
   readonly type: string
   readonly content?: unknown
+  /** Present on user messages. */
+  readonly text?: unknown
 }
 
 /** Reads one assistant message out of a session's model-context listing. */

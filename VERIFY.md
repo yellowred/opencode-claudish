@@ -1,4 +1,4 @@
-# Phase 1 platform checklist
+# Platform checklist (phases 1 and 2)
 
 Evidence labels:
 
@@ -57,3 +57,15 @@ The probe starts two project directories (two locations) in one private server, 
 - Event subscriptions are live only. Messages completed while the plugin was not loaded have no buffered text and get no automatic rewrite.
 - `opencode serve` prints a generated password and requires HTTP Basic auth (`opencode:<password>`); the smoke test reads it from the server's startup log. Configuring `OPENCODE_SERVER_PASSWORD` is reported to be broken on v2 (anomalyco/opencode#45856), so the scripts do not set it.
 - The TUI part (`src/tui.tsx`, `src/tui/*`) is typechecked but has not been run in a real TUI. Manual check: load the plugin in a project's `opencode.json`, start `opencode --standalone` there, send a prompt, run `/claudish panel`, and confirm the stub rewrite appears, the footer shows `claudish: on`, and `/claudish off` / `/claudish on` toggles it.
+
+## Phase 2: ollama and prompts
+
+Nothing in this section was run against a live ollama; none was installed or started. The request shape and the prompts are checked against the original `rewrite.sh` through `test/fixtures/parity.json`, which was captured by running the original script against a local HTTP server standing in for ollama.
+
+- **Does a live ollama accept `think: false` and `options.temperature`?** UNKNOWN. The body matches the original's byte for byte (as JSON), so the original's behavior is the reference. Manual step: with a pulled model, `curl -s localhost:11434/api/chat -d '{"model":"<m>","stream":false,"think":false,"options":{"temperature":0.3},"messages":[{"role":"user","content":"hi"}]}'` and confirm a `message.content` and no `thinking` field.
+- **Does a live ollama return `done_reason: "length"` when output is cut?** UNKNOWN. The original relies on it. Manual step: repeat the call above with `"options":{"num_predict":5}` and check `done_reason`.
+- **Is `prompt_eval_count` a reliable signal for silently dropped input?** UNKNOWN. The guard compares the user text's length / 4 against `prompt_eval_count * 1.5`. The system prompt only adds to the count, so a long message that fit is not flagged. The risk is the other direction: if ollama reuses its prompt cache (for example when a retry sends an identical prompt) it may report a much smaller `prompt_eval_count` or omit it, and a retry of a long message could be reported as truncated. Manual step: send the same long request twice and compare `prompt_eval_count`; a missing or zero value is ignored by the guard.
+- **Does the 404 mapping to "model not pulled" hold?** UNKNOWN against a live server. Mapped from the original's `grep -i 'not found'` plus HTTP 404, which ollama uses for an unknown model. A 404 from a wrong `ollamaUrl` path would be reported the same way.
+- **What do user messages in `ctx.session.context` look like?** CODE-INSPECTED: `SessionMessageUser` has `type: "user"` and a string `text`. The smoke test exercises the call against a real server but the stub provider ignores the question, so whether the question is found at runtime is UNKNOWN. Manual step: with `provider: "ollama"` and a request logger in front of ollama, check the system prompt for "For context, the user asked the assistant".
+- **Re-rewrite on a style, language or model change** reschedules the newest message of every session with a stored pointer. Plugin storage is global per plugin id (see above), so an instance may also re-run sessions from other locations, if `ctx.session.context` can read them. UNKNOWN whether it can.
+- **Language and `session.context`**: the original also reads a `language` key from `.claude/settings*.json`; this port does not (OpenCode has no such key). Only the `language` option and `/claudish language` apply.

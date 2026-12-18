@@ -86,7 +86,7 @@ await writeFile(contractFile, compiled.outputFiles[0].text)
 const { Claudish } = await import(contractFile)
 await writeFile(
   path.join(project, "opencode.json"),
-  JSON.stringify({ $schema: "https://opencode.ai/config.json", plugins: [root] }, null, 2),
+  JSON.stringify({ $schema: "https://opencode.ai/config.json", plugins: [{ package: root, options: { minChars: 0 } }] }, null, 2),
 )
 await writeFile(
   path.join(project, ".opencode", "plugins", "mock-provider", "index.ts"),
@@ -196,7 +196,8 @@ try {
   }
   assert(ready.messageID === assistantID, `rewrite is for ${ready.messageID}, assistant message is ${assistantID}`)
   assert(ready.text.startsWith("[stub rewrite] The migration finished"), `unexpected rewrite text: ${ready.text}`)
-  assert(ready.label === "stub", `unexpected label: ${ready.label}`)
+  assert(ready.label === "💬 In plain **language**:", `unexpected label: ${ready.label}`)
+  assert(ready.provider === "stub", `unexpected provider: ${ready.provider}`)
   const mine = updates.filter((event) => event.sessionID === sessionID)
   const count = (status) => mine.filter((event) => event.status === status).length
   assert(count("pending") === 1 && count("ready") === 1, `expected one pending and one ready update, got ${JSON.stringify(mine)}`)

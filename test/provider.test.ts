@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { ProviderError, STUB_PREFIX, StubProvider } from "../src/server/provider.js"
 
-const request = (text: string, signal = new AbortController().signal) => ({ text, model: "stub", signal })
+const request = (text: string, signal = new AbortController().signal) => ({ text, system: "system", model: "stub", signal })
 
 describe("StubProvider", () => {
   it("is deterministic and derived from the input", async () => {
@@ -10,7 +10,6 @@ describe("StubProvider", () => {
     const second = await provider.rewrite(request("one two three four five"))
     expect(first).toEqual(second)
     expect(first.text).toBe(`${STUB_PREFIX} one two three …`)
-    expect(first.label).toBe("stub")
   })
 
   it("does not add an ellipsis when nothing was cut", async () => {
@@ -18,7 +17,7 @@ describe("StubProvider", () => {
     expect(result.text).toBe(`${STUB_PREFIX} short text`)
   })
 
-  it.each(["timeout", "unreachable"] as const)("injects a %s failure", async (fail) => {
+  it.each(["timeout", "unreachable", "model_missing", "provider_error", "truncated"] as const)("injects a %s failure", async (fail) => {
     await expect(new StubProvider({ fail }).rewrite(request("x"))).rejects.toMatchObject({
       name: "ProviderError",
       kind: fail,

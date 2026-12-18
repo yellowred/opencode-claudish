@@ -1,0 +1,182 @@
+[
+  {
+    "name": "default",
+    "style": "",
+    "language": "",
+    "text": "Step 1 finished: the build for the service passed and I wrote the report for you. Step 2 finished: the build for the service passed and I wrote the report for you. Step 3 finished: the build for the service passed and I wrote the report for you. Step 4 finished: the build for the service passed and I wrote the report for you.\n\n```ts\nconst answer = 42\n```\n\nПерезапуск занял 3 секунды 🚀 and everything stayed green.",
+    "question": "Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. конец",
+    "model": "fixture-model",
+    "label": "💬 In plain **language**:",
+    "request": {
+      "url": "/api/chat",
+      "body": {
+        "model": "fixture-model",
+        "stream": false,
+        "think": false,
+        "options": {
+          "temperature": 0.3
+        },
+        "messages": [
+          {
+            "role": "system",
+            "content": "You rewrite the assistant's message into much simpler, plain language. Write the rewrite in the same language as the message you are rewriting. Keep every fact, name, number, and file path. Use short sentences and everyday words. Leave fenced code blocks unchanged. Output ONLY the rewritten message with no preamble, labels, or commentary.\n\nThe text you are given is a message the assistant wrote to the user. In it, \"I\", \"me\", and \"my\" refer to the assistant; \"you\" and \"your\" refer to the user. Keep that same point of view in the rewrite — never swap the two, and never address the assistant.\n\nFor context, the user asked the assistant: \"Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает 🧱 на CI, но не локально. Объясни, почему сборка падает \". Use this only to understand the message. Do NOT rewrite, answer, or repeat the user's question — rewrite only the assistant's message that follows."
+          },
+          {
+            "role": "user",
+            "content": "Step 1 finished: the build for the service passed and I wrote the report for you. Step 2 finished: the build for the service passed and I wrote the report for you. Step 3 finished: the build for the service passed and I wrote the report for you. Step 4 finished: the build for the service passed and I wrote the report for you.\n\n```ts\nconst answer = 42\n```\n\nПерезапуск занял 3 секунды 🚀 and everything stayed green."
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "tldr",
+    "style": "tldr",
+    "language": "",
+    "text": "Step 1 finished: the build for the service passed and I wrote the report for you. Step 2 finished: the build for the service passed and I wrote the report for you. Step 3 finished: the build for the service passed and I wrote the report for you. Step 4 finished: the build for the service passed and I wrote the report for you.\n\n```ts\nconst answer = 42\n```\n\nПерезапуск занял 3 секунды 🚀 and everything stayed green.",
+    "question": "Did the deploy work?",
+    "model": "fixture-model",
+    "label": "📌 **TL;DR**:",
+    "request": {
+      "url": "/api/chat",
+      "body": {
+        "model": "fixture-model",
+        "stream": false,
+        "think": false,
+        "options": {
+          "temperature": 0.3
+        },
+        "messages": [
+          {
+            "role": "system",
+            "content": "You rewrite the assistant's message as a SHORT summary in simple, plain language. This is a simplification, NOT a translation: it must be clearly shorter than the original — aim for half its length or less. Keep the key facts, decisions, numbers, and file paths; drop repetitions, hedges, and secondary detail. Keep technical terms, commands, and identifiers in their original form. Omit fenced code blocks (the original text is always in the transcript). Write the rewrite in the same language as the message you are rewriting. Output ONLY the rewritten message with no preamble, labels, or commentary.\n\nThe text you are given is a message the assistant wrote to the user. In it, \"I\", \"me\", and \"my\" refer to the assistant; \"you\" and \"your\" refer to the user. Keep that same point of view in the rewrite — never swap the two, and never address the assistant.\n\nFor context, the user asked the assistant: \"Did the deploy work?\". Use this only to understand the message. Do NOT rewrite, answer, or repeat the user's question — rewrite only the assistant's message that follows."
+          },
+          {
+            "role": "user",
+            "content": "Step 1 finished: the build for the service passed and I wrote the report for you. Step 2 finished: the build for the service passed and I wrote the report for you. Step 3 finished: the build for the service passed and I wrote the report for you. Step 4 finished: the build for the service passed and I wrote the report for you.\n\n```ts\nconst answer = 42\n```\n\nПерезапуск занял 3 секунды 🚀 and everything stayed green."
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "language-esperanto",
+    "style": "",
+    "language": "Esperanto",
+    "text": "Step 1 finished: the build for the service passed and I wrote the report for you. Step 2 finished: the build for the service passed and I wrote the report for you. Step 3 finished: the build for the service passed and I wrote the report for you. Step 4 finished: the build for the service passed and I wrote the report for you.\n\n```ts\nconst answer = 42\n```\n\nПерезапуск занял 3 секунды 🚀 and everything stayed green.",
+    "question": "Did the deploy work?",
+    "model": "fixture-model",
+    "label": "💬 In plain **Esperanto**:",
+    "request": {
+      "url": "/api/chat",
+      "body": {
+        "model": "fixture-model",
+        "stream": false,
+        "think": false,
+        "options": {
+          "temperature": 0.3
+        },
+        "messages": [
+          {
+            "role": "system",
+            "content": "You rewrite the assistant's message into much simpler, plain language. Write the rewrite in the same language as the message you are rewriting. Keep every fact, name, number, and file path. Use short sentences and everyday words. Leave fenced code blocks unchanged. Output ONLY the rewritten message with no preamble, labels, or commentary.\n\nWrite the rewrite in Esperanto instead, whatever language the assistant's message is in. Use Esperanto for all prose, including headings and lists. Keep code, identifiers, file paths, commands, and quoted output exactly as they are.\n\nThe text you are given is a message the assistant wrote to the user. In it, \"I\", \"me\", and \"my\" refer to the assistant; \"you\" and \"your\" refer to the user. Keep that same point of view in the rewrite — never swap the two, and never address the assistant.\n\nFor context, the user asked the assistant: \"Did the deploy work?\". Use this only to understand the message. Do NOT rewrite, answer, or repeat the user's question — rewrite only the assistant's message that follows."
+          },
+          {
+            "role": "user",
+            "content": "Step 1 finished: the build for the service passed and I wrote the report for you. Step 2 finished: the build for the service passed and I wrote the report for you. Step 3 finished: the build for the service passed and I wrote the report for you. Step 4 finished: the build for the service passed and I wrote the report for you.\n\n```ts\nconst answer = 42\n```\n\nПерезапуск занял 3 секунды 🚀 and everything stayed green."
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "5y-language",
+    "style": "5y",
+    "language": "Português do Brasil",
+    "text": "Step 1 finished: the build for the service passed and I wrote the report for you. Step 2 finished: the build for the service passed and I wrote the report for you. Step 3 finished: the build for the service passed and I wrote the report for you. Step 4 finished: the build for the service passed and I wrote the report for you.\n\n```ts\nconst answer = 42\n```\n\nПерезапуск занял 3 секунды 🚀 and everything stayed green.",
+    "question": "Did the deploy work?",
+    "model": "fixture-model",
+    "label": "👶 Like you're **five**, in Português do Brasil:",
+    "request": {
+      "url": "/api/chat",
+      "body": {
+        "model": "fixture-model",
+        "stream": false,
+        "think": false,
+        "options": {
+          "temperature": 0.3
+        },
+        "messages": [
+          {
+            "role": "system",
+            "content": "You rewrite the assistant's message as if explaining it to a five-year-old: very simple words, short sentences, a friendly tone, and simple comparisons for hard ideas. Keep every important fact, name, number, and file path accurate. Keep technical terms, commands, and identifiers in their original form. Leave fenced code blocks unchanged. Write the rewrite in the same language as the message you are rewriting. Output ONLY the rewritten message with no preamble, labels, or commentary.\n\nWrite the rewrite in Português do Brasil instead, whatever language the assistant's message is in. Use Português do Brasil for all prose, including headings and lists. Keep code, identifiers, file paths, commands, and quoted output exactly as they are.\n\nThe text you are given is a message the assistant wrote to the user. In it, \"I\", \"me\", and \"my\" refer to the assistant; \"you\" and \"your\" refer to the user. Keep that same point of view in the rewrite — never swap the two, and never address the assistant.\n\nFor context, the user asked the assistant: \"Did the deploy work?\". Use this only to understand the message. Do NOT rewrite, answer, or repeat the user's question — rewrite only the assistant's message that follows."
+          },
+          {
+            "role": "user",
+            "content": "Step 1 finished: the build for the service passed and I wrote the report for you. Step 2 finished: the build for the service passed and I wrote the report for you. Step 3 finished: the build for the service passed and I wrote the report for you. Step 4 finished: the build for the service passed and I wrote the report for you.\n\n```ts\nconst answer = 42\n```\n\nПерезапуск занял 3 секунды 🚀 and everything stayed green."
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "caveman-no-question",
+    "style": "caveman",
+    "language": "",
+    "text": "Step 1 finished: the build for the service passed and I wrote the report for you. Step 2 finished: the build for the service passed and I wrote the report for you. Step 3 finished: the build for the service passed and I wrote the report for you. Step 4 finished: the build for the service passed and I wrote the report for you.\n\n```ts\nconst answer = 42\n```\n\nПерезапуск занял 3 секунды 🚀 and everything stayed green.",
+    "model": "fixture-model",
+    "label": "🦴 **Ugh.** Me say:",
+    "request": {
+      "url": "/api/chat",
+      "body": {
+        "model": "fixture-model",
+        "stream": false,
+        "think": false,
+        "options": {
+          "temperature": 0.3
+        },
+        "messages": [
+          {
+            "role": "system",
+            "content": "You rewrite the assistant's message as blunt caveman speak: very short sentences, simple forceful words, no articles, present tense. Grunt where a sentence would only hedge. Keep every important fact, name, number, and file path accurate — caveman is dumb about grammar, never about facts. Keep technical terms, commands, identifiers, and file paths exactly as written; do not cave-speak them. Leave fenced code blocks unchanged. Write the rewrite in the same language as the message you are rewriting. Output ONLY the rewritten message with no preamble, labels, or commentary.\n\nThe text you are given is a message the assistant wrote to the user. In it, \"I\", \"me\", and \"my\" refer to the assistant; \"you\" and \"your\" refer to the user. Keep that same point of view in the rewrite — never swap the two, and never address the assistant."
+          },
+          {
+            "role": "user",
+            "content": "Step 1 finished: the build for the service passed and I wrote the report for you. Step 2 finished: the build for the service passed and I wrote the report for you. Step 3 finished: the build for the service passed and I wrote the report for you. Step 4 finished: the build for the service passed and I wrote the report for you.\n\n```ts\nconst answer = 42\n```\n\nПерезапуск занял 3 секунды 🚀 and everything stayed green."
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "prompt-file",
+    "style": "caveman",
+    "language": "Esperanto",
+    "text": "Step 1 finished: the build for the service passed and I wrote the report for you. Step 2 finished: the build for the service passed and I wrote the report for you. Step 3 finished: the build for the service passed and I wrote the report for you. Step 4 finished: the build for the service passed and I wrote the report for you.\n\n```ts\nconst answer = 42\n```\n\nПерезапуск занял 3 секунды 🚀 and everything stayed green.",
+    "question": "Did the deploy work?",
+    "promptFileText": "Rewrite as a haiku.\nKeep names.\n\n",
+    "model": "fixture-model",
+    "label": "🦴 **Ugh.** Me say in Esperanto:",
+    "request": {
+      "url": "/api/chat",
+      "body": {
+        "model": "fixture-model",
+        "stream": false,
+        "think": false,
+        "options": {
+          "temperature": 0.3
+        },
+        "messages": [
+          {
+            "role": "system",
+            "content": "Rewrite as a haiku.\nKeep names.\n\nThe text you are given is a message the assistant wrote to the user. In it, \"I\", \"me\", and \"my\" refer to the assistant; \"you\" and \"your\" refer to the user. Keep that same point of view in the rewrite — never swap the two, and never address the assistant.\n\nFor context, the user asked the assistant: \"Did the deploy work?\". Use this only to understand the message. Do NOT rewrite, answer, or repeat the user's question — rewrite only the assistant's message that follows."
+          },
+          {
+            "role": "user",
+            "content": "Step 1 finished: the build for the service passed and I wrote the report for you. Step 2 finished: the build for the service passed and I wrote the report for you. Step 3 finished: the build for the service passed and I wrote the report for you. Step 4 finished: the build for the service passed and I wrote the report for you.\n\n```ts\nconst answer = 42\n```\n\nПерезапуск занял 3 секунды 🚀 and everything stayed green."
+          }
+        ]
+      }
+    }
+  }
+]

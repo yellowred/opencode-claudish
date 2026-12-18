@@ -1,9 +1,17 @@
-export type ProviderErrorKind = "timeout" | "unreachable" | "empty"
+export type ProviderErrorKind =
+  | "timeout"
+  | "unreachable"
+  | "model_missing"
+  | "provider_error"
+  | "empty"
+  | "truncated"
 
 export class ProviderError extends Error {
   constructor(
     readonly kind: ProviderErrorKind,
     message: string,
+    /** Reason shown to the user in place of the generic one for this kind. */
+    readonly userMessage?: string,
   ) {
     super(message)
     this.name = "ProviderError"
@@ -12,13 +20,13 @@ export class ProviderError extends Error {
 
 export interface RewriteRequest {
   text: string
+  system: string
   model: string
   signal: AbortSignal
 }
 
 export interface RewriteResult {
   text: string
-  label?: string
 }
 
 export interface RewriteProvider {
@@ -46,11 +54,12 @@ export class StubProvider implements RewriteProvider {
     request.signal.throwIfAborted()
     if (fail === "timeout") throw new ProviderError("timeout", "stub provider: injected timeout")
     if (fail === "unreachable") throw new ProviderError("unreachable", "stub provider: injected unreachable")
-    if (fail === "empty") return { text: "", label: "stub" }
+    if (fail !== undefined && fail !== "empty") throw new ProviderError(fail, `stub provider: injected ${fail}`)
+    if (fail === "empty") return { text: "" }
     const tokens = request.text.split(/\s+/).filter((token) => token.length > 0)
     const kept = tokens.slice(0, words).join(" ")
     const ellipsis = tokens.length > words ? " …" : ""
-    return { text: `${STUB_PREFIX} ${kept}${ellipsis}`, label: "stub" }
+    return { text: `${STUB_PREFIX} ${kept}${ellipsis}` }
   }
 }
 

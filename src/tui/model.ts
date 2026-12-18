@@ -1,6 +1,6 @@
 import type { OpenCodeClient } from "@opencode/client"
 import { createSignal, type Accessor } from "solid-js"
-import { parseRewriteView, parseStateView, type RewriteView, type StateView } from "../protocol.js"
+import { parseRewriteView, parseStateView, type OverridePatch, type RewriteView, type StateView } from "../protocol.js"
 import { Claudish } from "../rpc.js"
 
 export interface Model {
@@ -9,6 +9,8 @@ export interface Model {
   readonly invalidations: Accessor<number>
   fetchRewrite(sessionID: string, retry?: boolean): Promise<RewriteView>
   setEnabled(enabled: boolean): Promise<void>
+  /** Applies an override patch (an empty string clears one) and returns the resulting state. */
+  setOverride(patch: OverridePatch): Promise<StateView | undefined>
   resetOverrides(): Promise<void>
   dispose(): void
 }
@@ -57,6 +59,11 @@ export function createModel(client: OpenCodeClient): Model {
     },
     async setEnabled(enabled) {
       setState(parseStateView(await rpc.setOverride({ patch: { enabled } })))
+    },
+    async setOverride(patch) {
+      const next = parseStateView(await rpc.setOverride({ patch }))
+      setState(next)
+      return next
     },
     async resetOverrides() {
       setState(parseStateView(await rpc.resetOverrides({})))
