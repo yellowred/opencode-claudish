@@ -24,8 +24,8 @@ export const EVENT_NAME_LIMIT = 128
 
 export type SettingSource = "override" | "option" | "default"
 
-export type ProviderID = "stub" | "ollama"
-export const PROVIDER_IDS: readonly ProviderID[] = ["stub", "ollama"]
+export const PROVIDER_IDS = ["stub", "ollama", "anthropic", "openai", "codex"] as const
+export type ProviderID = (typeof PROVIDER_IDS)[number]
 
 export function isProviderID(value: unknown): value is ProviderID {
   return typeof value === "string" && (PROVIDER_IDS as readonly string[]).includes(value)
@@ -36,6 +36,13 @@ export interface Settings {
   provider: ProviderID
   model: string
   ollamaUrl: string
+  anthropicUrl: string
+  openaiUrl: string
+  /** reasoning_effort sent to the openai provider; empty omits the field. */
+  openaiEffort: string
+  /** model_reasoning_effort passed to the codex CLI; empty keeps the CLI's own. */
+  codexEffort: string
+  anthropicMaxTokens: number
   style: Style | ""
   language: string
   minChars: number
@@ -48,6 +55,11 @@ export const SETTING_KEYS: ReadonlyArray<keyof Settings> = [
   "provider",
   "model",
   "ollamaUrl",
+  "anthropicUrl",
+  "openaiUrl",
+  "openaiEffort",
+  "codexEffort",
+  "anthropicMaxTokens",
   "style",
   "language",
   "minChars",
@@ -207,11 +219,17 @@ export function parseStateView(value: unknown): StateView | undefined {
   const provenance = value["provenance"]
   if (!isRecord(settings) || !isRecord(provenance)) return undefined
   const { enabled, provider, model, ollamaUrl, style, language, minChars, promptFile, timeoutMs } = settings
+  const { anthropicUrl, openaiUrl, openaiEffort, codexEffort, anthropicMaxTokens } = settings
   if (
     typeof enabled !== "boolean" ||
     !isProviderID(provider) ||
     typeof model !== "string" ||
     typeof ollamaUrl !== "string" ||
+    typeof anthropicUrl !== "string" ||
+    typeof openaiUrl !== "string" ||
+    typeof openaiEffort !== "string" ||
+    typeof codexEffort !== "string" ||
+    typeof anthropicMaxTokens !== "number" ||
     !(style === "" || isStyle(style)) ||
     typeof language !== "string" ||
     typeof minChars !== "number" ||
@@ -226,7 +244,22 @@ export function parseStateView(value: unknown): StateView | undefined {
     sources[key] = item as SettingSource
   }
   return {
-    settings: { enabled, provider, model, ollamaUrl, style, language, minChars, promptFile, timeoutMs },
+    settings: {
+      enabled,
+      provider,
+      model,
+      ollamaUrl,
+      anthropicUrl,
+      openaiUrl,
+      openaiEffort,
+      codexEffort,
+      anthropicMaxTokens,
+      style,
+      language,
+      minChars,
+      promptFile,
+      timeoutMs,
+    },
     provenance: sources as StateView["provenance"],
   }
 }

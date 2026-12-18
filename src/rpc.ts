@@ -1,4 +1,5 @@
 import { Rpc } from "@opencode/plugin/rpc"
+import { PROVIDER_IDS } from "./protocol.js"
 
 const emptyObject = { type: "object", additionalProperties: false } as const
 
@@ -6,9 +7,14 @@ const source = { type: "string", enum: ["override", "option", "default"] } as co
 
 const settingProperties = {
   enabled: { type: "boolean" },
-  provider: { type: "string", enum: ["stub", "ollama"] },
+  provider: { type: "string", enum: PROVIDER_IDS },
   model: { type: "string" },
   ollamaUrl: { type: "string" },
+  anthropicUrl: { type: "string" },
+  openaiUrl: { type: "string" },
+  openaiEffort: { type: "string" },
+  codexEffort: { type: "string" },
+  anthropicMaxTokens: { type: "number" },
   style: { type: "string", enum: ["", "tldr", "5y", "caveman"] },
   language: { type: "string" },
   minChars: { type: "number" },

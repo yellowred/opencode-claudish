@@ -1,7 +1,7 @@
 import { labelFor } from "../core/labels.js"
 import { passesGate } from "../core/prose.js"
 import { buildSystemPrompt } from "../core/prompt.js"
-import { boundedText, EVENT_NAME_LIMIT, EVENT_REASON_LIMIT, SHORT_REASON, type NoticeKind, type OverridePatch, Overrides, RewriteStatus, RewriteView, Settings, StateView } from "../protocol.js"
+import { boundedText, EVENT_NAME_LIMIT, EVENT_REASON_LIMIT, SHORT_REASON, type NoticeKind, type OverridePatch, Overrides, ProviderID, RewriteStatus, RewriteView, Settings, StateView } from "../protocol.js"
 import { Deduper, isUsableFinish, normalizeEvent, REMOTE_STATE_EVENT, TOOL_CALLS_FINISH, type NormalizedEvent, type RawEvent } from "./events.js"
 import { ProviderError, type ProviderErrorKind, type RewriteProvider } from "./provider.js"
 import type { QuestionSource } from "./question.js"
@@ -143,6 +143,11 @@ function failureReason(kind: ProviderErrorKind, settings: Settings): string {
     case "truncated":
       return "the rewrite hit the model's output limit"
   }
+}
+
+/** The stub ignores the model, and the codex CLI falls back to its configured default. */
+function modelRequired(provider: ProviderID): boolean {
+  return provider !== "stub" && provider !== "codex"
 }
 
 /** The settings that change what a rewrite says. */
@@ -453,7 +458,7 @@ export class Service {
       this.counters.skippedShort++
       return this.commitSkipped(sessionID, messageID, SHORT_REASON, mode.supersede)
     }
-    if (settings.provider !== "stub" && settings.model === "") {
+    if (settings.model === "" && modelRequired(settings.provider)) {
       this.counters.skippedNoModel++
       return this.commitSkipped(sessionID, messageID, NO_MODEL_REASON, mode.supersede, "no_model")
     }
