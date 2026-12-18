@@ -107,6 +107,46 @@ describe("Service completion handling", () => {
   })
 })
 
+describe("Service location filter", () => {
+  function located(directory: string) {
+    const text = new BufferedTextSource()
+    const service = new Service({
+      store: new Store(new MemoryKv()),
+      text,
+      feed: text,
+      options: {},
+      location: directory,
+      provider: () => new StubProvider(),
+      publishRewrite: () => {},
+      publishState: () => {},
+    })
+    return service
+  }
+  const at = (directory: string | undefined, event: { type: string; data: unknown }) => ({
+    ...event,
+    ...(directory === undefined ? {} : { location: { directory } }),
+  })
+
+  it("ignores events stamped with another location", async () => {
+    const service = located("/work/a")
+    await service.handleEvent(at("/work/b", textEnded("s", "m", 0, "other project")))
+    await service.handleEvent(at("/work/b", stepEnded("s", "m")))
+    await flush()
+    expect(service.counters.scheduled).toBe(0)
+    expect(service.counters.skippedOtherLocation).toBe(2)
+  })
+
+  it("handles events of its own location and events without a location", async () => {
+    const service = located("/work/a")
+    await service.handleEvent(at("/work/a", textEnded("s", "m", 0, "mine")))
+    await service.handleEvent(at("/work/a", stepEnded("s", "m")))
+    await service.handleEvent(at(undefined, { type: "session.deleted", data: { sessionID: "other" } }))
+    await flush()
+    expect(service.counters.scheduled).toBe(1)
+    expect(service.counters.skippedOtherLocation).toBe(0)
+  })
+})
+
 describe("Service failures", () => {
   it.each([
     ["timeout", "the rewrite timed out"],

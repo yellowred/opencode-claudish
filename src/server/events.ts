@@ -10,6 +10,8 @@ export const SUBSCRIBED_EVENT_TYPES = [
 export interface RawEvent {
   readonly type: string
   readonly data?: unknown
+  /** Absent on some event types, such as session.execution.* and session.forked. */
+  readonly location?: { readonly directory?: string } | null
 }
 
 export type NormalizedEvent =

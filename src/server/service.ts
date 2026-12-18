@@ -18,6 +18,8 @@ export interface ServiceDeps {
   log?: (message: string) => void
   now?: () => number
   scheduler?: Scheduler
+  /** This plugin instance's directory; events stamped with another location are ignored. */
+  location?: string
 }
 
 interface Pending {
@@ -34,6 +36,7 @@ export interface Counters {
   skippedDisabled: number
   skippedDuplicate: number
   skippedNoText: number
+  skippedOtherLocation: number
   discardedStale: number
 }
 
@@ -52,6 +55,7 @@ export class Service {
     skippedDisabled: 0,
     skippedDuplicate: 0,
     skippedNoText: 0,
+    skippedOtherLocation: 0,
     discardedStale: 0,
   }
 
@@ -104,6 +108,13 @@ export class Service {
   }
 
   async handleEvent(raw: RawEvent): Promise<void> {
+    // Every location's plugin instance receives every location's events; without this filter
+    // each instance would rewrite the same message.
+    const directory = raw.location?.directory
+    if (this.deps.location !== undefined && directory !== undefined && directory !== this.deps.location) {
+      this.counters.skippedOtherLocation++
+      return
+    }
     const event = normalizeEvent(raw)
     if (!event) return
     this.deps.feed?.observe(event)

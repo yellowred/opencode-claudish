@@ -37,6 +37,7 @@ export default Plugin.define({
       text,
       feed: buffered,
       options: ctx.options,
+      location: ctx.location.directory,
       provider: (id) => (id === "stub" ? new StubProvider() : undefined),
       publishRewrite: (sessionID, messageID, status) => events?.emit("rewriteUpdated", { sessionID, messageID, status }),
       publishState: () => events?.emit("stateUpdated", {}),
