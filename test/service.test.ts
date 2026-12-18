@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { SHORT_REASON, type RewriteStatus } from "../src/protocol.js"
 import { labelFor } from "../src/core/labels.js"
 import { ProviderError, STUB_PREFIX, StubProvider, type RewriteProvider, type RewriteRequest } from "../src/server/provider.js"
+import { AnthropicProvider } from "../src/server/anthropic.js"
 import { REMOTE_STATE_EVENT } from "../src/server/events.js"
 import type { PublishDetail } from "../src/server/service.js"
 import { NO_MODEL_REASON, NOT_OWNER_REASON, OVERRIDE_POLL_MS, Service, type ServiceDeps } from "../src/server/service.js"
@@ -1257,5 +1258,54 @@ describe("Service failure classification", () => {
     const { answer, events } = capture(new Gated())
     await answer("s", "m", "text")
     expect(events[0]).toEqual({ status: "pending", detail: undefined })
+  })
+})
+
+describe("Service model requirement", () => {
+  it.each([
+    [{ provider: "codex" }, ""],
+    [{ provider: "anthropic" }, "claude-haiku-5-5"],
+    [{ provider: "openai" }, "gpt-5.6-luna"],
+  ])("schedules %j with model %j", async (options, model) => {
+    const provider = new Gated()
+    const { service, answer } = setup(provider, options)
+    await answer("s", "m", "text")
+    await flush()
+    expect(service.counters.scheduled).toBe(1)
+    expect(service.counters.skippedNoModel).toBe(0)
+    expect(provider.calls[0]?.request.model).toBe(model)
+    service.dispose()
+  })
+
+  it("skips openai with a custom URL and no model", async () => {
+    const provider = new Gated()
+    const { service, answer } = setup(provider, { provider: "openai", openaiUrl: "http://localhost:1234/v1" })
+    await answer("s", "m", "text")
+    await flush()
+    expect(await service.getRewrite({ sessionID: "s" })).toMatchObject({ status: "skipped", reason: NO_MODEL_REASON })
+    expect(service.counters.skippedNoModel).toBe(1)
+    expect(provider.calls).toHaveLength(0)
+  })
+})
+
+describe("Service and API keys", () => {
+  it("publishes and stores an upstream error that echoed the key only in redacted form", async () => {
+    const secret = "sk-test-DO-NOT-LEAK-service"
+    const events: unknown[] = []
+    const provider = new AnthropicProvider({
+      baseUrl: "https://anthropic.test",
+      apiKey: secret,
+      maxTokens: 1,
+      timeoutMs: 1000,
+      fetch: (async () => new Response(JSON.stringify({ error: { message: `bad key ${secret}` } }), { status: 401 })) as typeof fetch,
+    })
+    const { service, answer, kv } = setup(provider, { provider: "anthropic" }, {
+      publishRewrite: (_session, _message, status, detail) => void events.push({ status, detail }),
+    })
+    await answer("s", "m", "text")
+    await vi.waitFor(() => expect(events).toHaveLength(2))
+    const seen = JSON.stringify([events, [...kv.data], service.getState(), await service.getRewrite({ sessionID: "s" })])
+    expect(seen).toContain("bad key [redacted]")
+    expect(seen).not.toContain(secret)
   })
 })

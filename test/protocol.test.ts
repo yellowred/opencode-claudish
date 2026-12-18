@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest"
-import { parseGetRewriteInput, parseOverridePatch, parseRewriteEvent, parseRewriteView, parseStateView } from "../src/protocol.js"
+import {
+  parseGetRewriteInput,
+  parseOverridePatch,
+  parseRewriteEvent,
+  parseRewriteView,
+  parseStateView,
+  PROVIDER_IDS,
+} from "../src/protocol.js"
 import { Claudish } from "../src/rpc.js"
 import { resolveSettings } from "../src/server/settings.js"
 
@@ -93,6 +100,11 @@ describe("resolveSettings", () => {
     provider: "default",
     model: "default",
     ollamaUrl: "default",
+    anthropicUrl: "default",
+    openaiUrl: "default",
+    openaiEffort: "default",
+    codexEffort: "default",
+    anthropicMaxTokens: "default",
     style: "default",
     language: "default",
     minChars: "default",
@@ -107,6 +119,11 @@ describe("resolveSettings", () => {
         provider: "stub",
         model: "stub",
         ollamaUrl: "http://localhost:11434",
+        anthropicUrl: "https://api.anthropic.com",
+        openaiUrl: "https://api.openai.com/v1",
+        openaiEffort: "none",
+        codexEffort: "",
+        anthropicMaxTokens: 4096,
         style: "",
         language: "",
         minChars: 200,
@@ -138,7 +155,11 @@ describe("resolveSettings", () => {
         { enabled: "no", provider: 3, style: "formal", minChars: -1, timeoutMs: 0, ollamaUrl: "", model: "", language: 4 },
       ).provenance,
     ).toEqual(allDefault)
-    expect(resolveSettings({}, { provider: "openai" }).settings.provider).toBe("stub")
+    expect(resolveSettings({}, { provider: "gemini" }).settings.provider).toBe("stub")
+    expect(
+      resolveSettings({}, { anthropicUrl: "", openaiUrl: "//", openaiEffort: 1, codexEffort: null, anthropicMaxTokens: 1.5 }).provenance,
+    ).toEqual(allDefault)
+    expect(resolveSettings({}, { anthropicMaxTokens: 0 }).settings.anthropicMaxTokens).toBe(4096)
   })
 
   it("has no shipped model for ollama", () => {
@@ -150,7 +171,57 @@ describe("resolveSettings", () => {
   })
 })
 
+describe("resolveSettings for the cloud providers", () => {
+  it("takes the new keys from options only, without trailing slashes", () => {
+    const options = {
+      anthropicUrl: "http://a.test//",
+      openaiUrl: "http://o.test/v1/",
+      openaiEffort: "low",
+      codexEffort: "high",
+      anthropicMaxTokens: 10,
+    }
+    const resolved = resolveSettings({}, options)
+    expect(resolved.settings).toMatchObject({ ...options, anthropicUrl: "http://a.test", openaiUrl: "http://o.test/v1" })
+    for (const key of Object.keys(options)) expect(resolved.provenance[key as keyof typeof options]).toBe("option")
+    expect(parseStateView(resolved)).toEqual(resolved)
+    expect(parseStateView({ ...resolved, settings: { ...resolved.settings, anthropicMaxTokens: "10" } })).toBeUndefined()
+  })
+
+  it("resolves openaiEffort by presence", () => {
+    const effort = (options: Record<string, unknown>) => {
+      const resolved = resolveSettings({}, options)
+      return [resolved.settings.openaiEffort, resolved.provenance.openaiEffort]
+    }
+    expect(effort({})).toEqual(["none", "default"])
+    expect(effort({ openaiUrl: "https://api.openai.com/v1/" })).toEqual(["none", "default"])
+    expect(effort({ openaiUrl: "http://o.test/v1" })).toEqual(["", "default"])
+    expect(effort({ openaiEffort: "" })).toEqual(["", "option"])
+    expect(effort({ openaiUrl: "http://o.test/v1", openaiEffort: "low" })).toEqual(["low", "option"])
+  })
+
+  it.each([
+    [{ provider: "anthropic" }, "claude-haiku-5-5"],
+    [{ provider: "openai" }, "gpt-5.6-luna"],
+    [{ provider: "openai", openaiUrl: "https://api.openai.com/v1/" }, "gpt-5.6-luna"],
+    [{ provider: "openai", openaiUrl: "http://o.test/v1" }, ""],
+    [{ provider: "codex" }, ""],
+  ])("has the default model for %j", (options, model) => {
+    const resolved = resolveSettings({}, options)
+    expect([resolved.settings.model, resolved.provenance.model]).toEqual([model, "default"])
+    expect(resolveSettings({}, { ...options, model: "mine" }).provenance.model).toBe("option")
+    expect(resolveSettings({ model: "other" }, { ...options, model: "mine" }).settings.model).toBe("other")
+  })
+})
+
 describe("Claudish RPC contract", () => {
+  it("offers exactly the known providers", () => {
+    const state = Claudish.methods.getState.output as unknown as {
+      properties: { settings: { properties: { provider: { enum: readonly string[] } } } }
+    }
+    expect(state.properties.settings.properties.provider.enum).toEqual(PROVIDER_IDS)
+    expect(PROVIDER_IDS).toEqual(["stub", "ollama", "anthropic", "openai", "codex"])
+  })
+
   it("declares the agreed methods and events", () => {
     expect(Claudish.id).toBe("claudish")
     expect(Object.keys(Claudish.methods).sort()).toEqual(["getRewrite", "getState", "resetOverrides", "setOverride"])

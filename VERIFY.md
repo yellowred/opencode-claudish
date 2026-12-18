@@ -1,4 +1,4 @@
-# Platform checklist (phases 1 to 3)
+# Platform checklist (phases 1 to 3 and the cloud providers)
 
 Evidence labels:
 
@@ -104,3 +104,11 @@ The TUI toasts from `rewriteUpdated` event payloads only (`kind`, `reason`, `pro
 ## Solid runtime copies
 
 RUNTIME-CONFIRMED (transpile cache of the running host plus the behavior above): the host compiles plugin `.tsx`/`.jsx` modules with the Solid JSX transform and rewrites their `solid-js` and `@opentui/*` imports to its own runtime (`opentui:runtime-module:*`). A plain `.ts` module keeps its `solid-js` import from the plugin's own `node_modules` — a second, separate Solid runtime. Signals created in the second runtime render their current value in host components but never subscribe: the footer chip froze at its mount-time value and the open panel never refetched on `rewriteUpdated`, while every imperative path (commands, toasts, RPC calls) worked. Fixed by keeping every runtime `solid-js` import in `.tsx` files (`src/tui/model.tsx` is `.tsx` without JSX for exactly this reason); `test/tui-runtime-imports.test.ts` guards it. Worth reporting upstream: the host's own second loader intends to rewrite package imports in `.ts` files too, but it missed a local one.
+
+## anthropic, openai and codex providers
+
+- **Does the server plugin runtime expose `process.env` and `node:child_process`?** RUNTIME-CONFIRMED (host v2.4.6, private `opencode serve`, `scripts/smoke-e2e.mjs`): yes. In the anthropic scenario `CLAUDISH_ANTHROPIC_KEY`, set in the server's environment, arrived as `x-api-key`. In the codex scenario a stand-in `codex` script first on the server's `PATH` was spawned, received the message on stdin, did not receive the API key variables, and its `-o` file became the rewrite. UNKNOWN for the environment of the shared background service; manual step: export a key, restart the service, rewrite once with `provider: "anthropic"`.
+- **Real `codex exec`.** UNKNOWN: only the flags were checked, against `codex exec --help` of codex-cli 0.177.4. Manual step: set `provider: "codex"`, rewrite one answer, then check the latency, whether `-c model_reasoning_effort=low` takes effect, what appears under `~/.codex` despite `--ephemeral` (history, logs, project trust entries), and whether the user's global instructions or MCP servers affect the rewrite.
+- **codex on Windows.** UNKNOWN. An npm install provides `codex.cmd`, which `spawn` without a shell is not expected to start.
+- **Model-not-found envelopes.** Taken from vendor documentation, UNKNOWN live: Anthropic HTTP 404 with `error.type: "not_found_error"`; OpenAI `error.code: "model_not_found"`. Manual step: set a nonexistent model for each and check that the panel says the vendor has no model of that name. An OpenAI-compatible server with a different envelope is reported as a provider error instead.
+- **Live API calls** are not automated. Manual step: with a real key, rewrite one answer with each of `anthropic` and `openai` and default settings, which also checks the default model names and `reasoning_effort: "none"`.
