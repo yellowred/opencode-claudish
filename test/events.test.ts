@@ -42,6 +42,12 @@ describe("normalizeEvent", () => {
     })
   })
 
+  it("leaves a missing or unparseable finish undefined", () => {
+    for (const data of [{ sessionID: "s", assistantMessageID: "m" }, { sessionID: "s", assistantMessageID: "m", finish: 3 }, { sessionID: "s", assistantMessageID: "m", finish: "" }]) {
+      expect(normalizeEvent({ type: "session.step.ended", data })).toEqual({ kind: "stepEnded", sessionID: "s", assistantMessageID: "m", finish: undefined })
+    }
+  })
+
   it("ignores unknown types and malformed payloads", () => {
     expect(normalizeEvent({ type: "session.created", data: { sessionID: "s" } })).toBeUndefined()
     expect(normalizeEvent({ type: "session.step.ended", data: { sessionID: "s" } })).toBeUndefined()

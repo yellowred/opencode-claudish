@@ -84,7 +84,7 @@ describe("Service completion handling", () => {
     const { service, answer } = setup()
     await answer("s", "m1", "first answer")
     await flush()
-    await service.handleEvent(stepEnded("s", "m2", "tool-calls"))
+    await service.handleEvent(stepEnded("s", "m2"))
     await flush()
     expect((await service.getRewrite({ sessionID: "s" })).messageID).toBe("m1")
     expect(service.counters.skippedNoText).toBe(1)
@@ -617,5 +617,99 @@ describe("Service override changes", () => {
     gated.calls[1]?.gate.resolve("tldr rewrite")
     await flush()
     expect(await service.getRewrite({ sessionID: "s" })).toMatchObject({ status: "ready", text: "tldr rewrite" })
+  })
+})
+
+describe("Service multi-step turns", () => {
+  const NARRATION = "I will now inspect the repository and then change the file. ".repeat(6)
+  const FINAL = "The change is made and every check passes now."
+
+  it("rewrites only the final step of a turn that has its own id per step", async () => {
+    const recorder = new Recorder()
+    const { service, answer, published } = setup(recorder)
+    await answer("s", "m1", NARRATION, "tool-calls")
+    await answer("s", "m2", FINAL)
+    await flush()
+    expect(recorder.requests.map((request) => request.text)).toEqual([FINAL])
+    expect(service.counters.skippedToolStep).toBe(1)
+    expect(service.counters.scheduled).toBe(1)
+    expect(published.every(([, id]) => id === "m2")).toBe(true)
+    expect(await service.getRewrite({ sessionID: "s" })).toMatchObject({ status: "ready", messageID: "m2" })
+    expect(await service.getRewrite({ sessionID: "s", messageID: "m1" })).toMatchObject({ status: "skipped" })
+  })
+
+  it.each([
+    ["restarting", [0, 0]],
+    ["continuing", [0, 1]],
+  ] as const)("rewrites only the final text of a shared id whose ordinals are %s", async (_name, ordinals) => {
+    const recorder = new Recorder()
+    const { service } = setup(recorder)
+    await service.handleEvent(textEnded("s", "m", ordinals[0], NARRATION))
+    await service.handleEvent(stepEnded("s", "m", "tool-calls"))
+    await service.handleEvent(textEnded("s", "m", ordinals[1], FINAL))
+    await service.handleEvent(stepEnded("s", "m", "stop"))
+    await flush()
+    expect(recorder.requests.map((request) => request.text)).toEqual([FINAL])
+    expect(service.counters.skippedToolStep).toBe(1)
+  })
+
+  it("records nothing when tool steps are followed by a failed step", async () => {
+    const recorder = new Recorder()
+    const { service, answer, kv } = setup(recorder)
+    await answer("s", "m1", NARRATION, "tool-calls")
+    await service.handleEvent(textEnded("s", "m2", 0, "partial"))
+    await service.handleEvent({ type: "session.step.failed", data: { sessionID: "s", assistantMessageID: "m2" } })
+    await flush()
+    expect(recorder.requests).toHaveLength(0)
+    expect([...kv.data.keys()]).toEqual([])
+    expect(await service.getRewrite({ sessionID: "s" })).toEqual({ status: "none" })
+  })
+
+  it("stores a skipped record for the final id when the final step is short", async () => {
+    const recorder = new Recorder()
+    const { service, answer } = setup(recorder, { minChars: 50 })
+    await answer("s", "m1", NARRATION, "tool-calls")
+    await answer("s", "m2", "Done.")
+    await flush()
+    expect(recorder.requests).toHaveLength(0)
+    expect(await service.getRewrite({ sessionID: "s" })).toMatchObject({ status: "skipped", messageID: "m2", reason: SHORT_REASON })
+  })
+
+  it("handles a duplicate stop for one id once", async () => {
+    const recorder = new Recorder()
+    const { service, answer } = setup(recorder)
+    await answer("s", "m", FINAL)
+    await service.handleEvent(stepEnded("s", "m"))
+    await flush()
+    expect(recorder.requests).toHaveLength(1)
+    expect(service.counters.skippedDuplicate).toBe(1)
+  })
+
+  it.each([
+    ["missing", undefined],
+    ["empty", ""],
+  ])("keeps the text of a %s finish and lets a later stop admit it", async (_name, finish) => {
+    const recorder = new Recorder()
+    const { service } = setup(recorder)
+    await service.handleEvent(textEnded("s", "m", 0, FINAL))
+    await service.handleEvent({ type: "session.step.ended", data: { sessionID: "s", assistantMessageID: "m", ...(finish === undefined ? {} : { finish }) } })
+    await flush()
+    expect(recorder.requests).toHaveLength(0)
+    expect(service.counters.skippedAmbiguousFinish).toBe(1)
+    expect(await service.getRewrite({ sessionID: "s" })).toEqual({ status: "none" })
+    await service.handleEvent(stepEnded("s", "m"))
+    await flush()
+    expect(recorder.requests.map((request) => request.text)).toEqual([FINAL])
+    expect(service.counters.skippedDuplicate).toBe(0)
+  })
+
+  it("lets /claudish retry rewrite a message whose finish was ambiguous", async () => {
+    const recorder = new Recorder()
+    const { service } = setup(recorder)
+    await service.handleEvent(textEnded("s", "m", 0, FINAL))
+    await service.handleEvent({ type: "session.step.ended", data: { sessionID: "s", assistantMessageID: "m" } })
+    expect((await service.getRewrite({ sessionID: "s", messageID: "m", retry: true })).status).toBe("pending")
+    await flush()
+    expect(recorder.requests).toHaveLength(1)
   })
 })

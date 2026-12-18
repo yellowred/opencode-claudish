@@ -2,7 +2,7 @@ import { labelFor } from "../core/labels.js"
 import { passesGate } from "../core/prose.js"
 import { buildSystemPrompt } from "../core/prompt.js"
 import { SHORT_REASON, type OverridePatch, Overrides, RewriteStatus, RewriteView, Settings, StateView } from "../protocol.js"
-import { Deduper, isUsableFinish, normalizeEvent, type NormalizedEvent, type RawEvent } from "./events.js"
+import { Deduper, isUsableFinish, normalizeEvent, TOOL_CALLS_FINISH, type NormalizedEvent, type RawEvent } from "./events.js"
 import { ProviderError, type ProviderErrorKind, type RewriteProvider } from "./provider.js"
 import type { QuestionSource } from "./question.js"
 import { Scheduler } from "./scheduler.js"
@@ -41,6 +41,8 @@ export interface Counters {
   committed: number
   failed: number
   skippedFinish: number
+  skippedToolStep: number
+  skippedAmbiguousFinish: number
   skippedDisabled: number
   skippedDuplicate: number
   skippedNoText: number
@@ -81,6 +83,8 @@ export class Service {
     committed: 0,
     failed: 0,
     skippedFinish: 0,
+    skippedToolStep: 0,
+    skippedAmbiguousFinish: 0,
     skippedDisabled: 0,
     skippedDuplicate: 0,
     skippedNoText: 0,
@@ -261,6 +265,15 @@ export class Service {
 
   private async onStepEnded(event: Extract<NormalizedEvent, { kind: "stepEnded" }>): Promise<void> {
     const { sessionID, assistantMessageID: messageID } = event
+    if (event.finish === undefined) {
+      // Might be terminal, so the buffered text and the sighting are kept for a later stop or /claudish retry.
+      this.counters.skippedAmbiguousFinish++
+      return
+    }
+    if (event.finish === TOOL_CALLS_FINISH) {
+      this.counters.skippedToolStep++
+      return
+    }
     if (!isUsableFinish(event.finish)) {
       this.counters.skippedFinish++
       return

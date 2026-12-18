@@ -15,7 +15,7 @@ export interface RawEvent {
 }
 
 export type NormalizedEvent =
-  | { kind: "stepEnded"; sessionID: string; assistantMessageID: string; finish: string }
+  | { kind: "stepEnded"; sessionID: string; assistantMessageID: string; finish: string | undefined }
   | { kind: "stepFailed"; sessionID: string; assistantMessageID: string }
   | { kind: "textEnded"; sessionID: string; assistantMessageID: string; ordinal: number; text: string }
   | { kind: "sessionDeleted"; sessionID: string }
@@ -28,6 +28,9 @@ const UNUSABLE_FINISHES: ReadonlySet<string> = new Set(["error", "content-filter
 export function isUsableFinish(finish: string): boolean {
   return !UNUSABLE_FINISHES.has(finish)
 }
+
+/** The finish of a step that ends in tool calls; the answer continues in a later step. */
+export const TOOL_CALLS_FINISH = "tool-calls"
 
 function fields(data: unknown): Record<string, unknown> | undefined {
   return typeof data === "object" && data !== null ? (data as Record<string, unknown>) : undefined
@@ -47,7 +50,8 @@ export function normalizeEvent(event: RawEvent): NormalizedEvent | undefined {
 
   switch (event.type) {
     case "session.step.ended": {
-      const finish = typeof data["finish"] === "string" ? data["finish"] : "unknown"
+      const raw = data["finish"]
+      const finish = typeof raw === "string" && raw.length > 0 ? raw : undefined
       return assistantMessageID ? { kind: "stepEnded", sessionID, assistantMessageID, finish } : undefined
     }
     case "session.step.failed":

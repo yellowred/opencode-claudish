@@ -51,6 +51,22 @@ describe("BufferedTextSource", () => {
     expect(await source.take("s", "partial")).toBeUndefined()
   })
 
+  it("drops the text of a tool-call step, so an interruption has nothing provisional to keep or lose", async () => {
+    const source = new BufferedTextSource()
+    feed(source, textEnded("s", "m", 0, "narration"), stepEnded("s", "m", "tool-calls"))
+    expect(await source.take("s", "m")).toBeUndefined()
+    feed(source, textEnded("s", "m", 0, "second step"))
+    feed(source, { type: "session.execution.interrupted", data: { sessionID: "s", reason: "user" } })
+    expect(await source.take("s", "m")).toBeUndefined()
+  })
+
+  it("keeps the text of a step with an ambiguous finish", async () => {
+    const source = new BufferedTextSource()
+    feed(source, textEnded("s", "m", 0, "maybe final"), { type: "session.step.ended", data: { sessionID: "s", assistantMessageID: "m" } })
+    feed(source, { type: "session.execution.interrupted", data: { sessionID: "s", reason: "user" } })
+    expect(await source.take("s", "m")).toBe("maybe final")
+  })
+
   it("evicts the least recently touched message beyond its capacity", async () => {
     const source = new BufferedTextSource(2)
     feed(source, textEnded("s", "a", 0, "A"), textEnded("s", "b", 0, "B"), textEnded("s", "a", 1, "A2"), textEnded("s", "c", 0, "C"))

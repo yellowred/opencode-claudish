@@ -1,4 +1,4 @@
-import type { NormalizedEvent } from "./events.js"
+import { TOOL_CALLS_FINISH, type NormalizedEvent } from "./events.js"
 
 export interface TextSource {
   /** Returns the message's text parts joined in order, or undefined when the text is unavailable. */
@@ -48,7 +48,11 @@ export class BufferedTextSource implements TextSource, EventFed {
       }
       case "stepEnded": {
         const entry = this.messages.get(event.assistantMessageID)
-        if (entry) entry.ended = true
+        if (!entry) return
+        // Text before a tool call is provisional: a later step supersedes it. Dropping it here
+        // (rather than marking the entry ended) keeps an interruption from treating it as final.
+        if (event.finish === TOOL_CALLS_FINISH) this.messages.delete(event.assistantMessageID)
+        else entry.ended = true
         return
       }
       case "stepFailed":
