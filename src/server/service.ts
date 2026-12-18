@@ -1,6 +1,10 @@
-import type { Overrides, RewriteStatus, RewriteView, StateView } from "../protocol.js"
+import { labelFor } from "../core/labels.js"
+import { passesGate } from "../core/prose.js"
+import { buildSystemPrompt } from "../core/prompt.js"
+import { SHORT_REASON, type OverridePatch, Overrides, RewriteStatus, RewriteView, Settings, StateView } from "../protocol.js"
 import { Deduper, isUsableFinish, normalizeEvent, type NormalizedEvent, type RawEvent } from "./events.js"
-import { ProviderError, type RewriteProvider } from "./provider.js"
+import { ProviderError, type ProviderErrorKind, type RewriteProvider } from "./provider.js"
+import type { QuestionSource } from "./question.js"
 import { Scheduler } from "./scheduler.js"
 import { resolveSettings } from "./settings.js"
 import type { Store, StoredRewrite } from "./store.js"
@@ -11,7 +15,11 @@ export interface ServiceDeps {
   text: TextSource
   /** Receives every normalized event before it is handled, so the text source can buffer. */
   feed?: EventFed
-  provider: (id: string) => RewriteProvider | undefined
+  provider: (id: string, settings: Settings) => RewriteProvider | undefined
+  /** Source of the user's question, used as prompt context; the rewrite proceeds without it. */
+  question?: QuestionSource
+  /** Reads the prompt file; undefined when it is missing or unreadable. */
+  readFile?: (path: string) => Promise<string | undefined>
   options: Readonly<Record<string, unknown>>
   publishRewrite: (sessionID: string, messageID: string, status: RewriteStatus) => Promise<void> | void
   publishState: () => Promise<void> | void
@@ -36,15 +44,36 @@ export interface Counters {
   skippedDisabled: number
   skippedDuplicate: number
   skippedNoText: number
+  skippedShort: number
+  skippedNoModel: number
+  rescheduled: number
   skippedOtherLocation: number
   discardedStale: number
 }
 
-const FAILURE_REASONS = {
-  timeout: "the rewrite timed out",
-  unreachable: "the rewrite provider could not be reached",
-  empty: "the provider returned an empty rewrite",
-} as const
+export const NO_MODEL_REASON = "set the model option or /claudish model <name>"
+
+function failureReason(kind: ProviderErrorKind, settings: Settings): string {
+  switch (kind) {
+    case "timeout":
+      return "the rewrite timed out"
+    case "unreachable":
+      return "the rewrite provider could not be reached"
+    case "empty":
+      return "the provider returned an empty rewrite"
+    case "model_missing":
+      return `the model ${settings.model} is not pulled; run: ollama pull ${settings.model}`
+    case "provider_error":
+      return "the provider returned an error"
+    case "truncated":
+      return "the rewrite hit the model's output limit"
+  }
+}
+
+/** The settings that change what a rewrite says. */
+function rewriteKey(settings: Settings): string {
+  return JSON.stringify([settings.style, settings.language, settings.model, settings.promptFile])
+}
 
 export class Service {
   readonly counters: Counters = {
@@ -55,6 +84,9 @@ export class Service {
     skippedDisabled: 0,
     skippedDuplicate: 0,
     skippedNoText: 0,
+    skippedShort: 0,
+    skippedNoModel: 0,
+    rescheduled: 0,
     skippedOtherLocation: 0,
     discardedStale: 0,
   }
@@ -91,19 +123,33 @@ export class Service {
     return resolveSettings(this.overrides, this.deps.options)
   }
 
-  async setOverride(patch: Overrides): Promise<StateView> {
-    const wasEnabled = this.getState().settings.enabled
-    this.overrides = { ...this.overrides, ...patch }
+  async setOverride(patch: OverridePatch): Promise<StateView> {
+    const before = this.getState().settings
+    const next: Overrides = { ...this.overrides }
+    if (patch.enabled !== undefined) next.enabled = patch.enabled
+    if (patch.style !== undefined) {
+      if (patch.style === "") delete next.style
+      else next.style = patch.style
+    }
+    if (patch.language !== undefined) {
+      if (patch.language === "") delete next.language
+      else next.language = patch.language
+    }
+    if (patch.model !== undefined) {
+      if (patch.model === "") delete next.model
+      else next.model = patch.model
+    }
+    this.overrides = next
     await this.store.putOverrides(this.overrides)
-    await this.afterStateChange(wasEnabled)
+    await this.afterStateChange(before)
     return this.getState()
   }
 
   async resetOverrides(): Promise<StateView> {
-    const wasEnabled = this.getState().settings.enabled
+    const before = this.getState().settings
     this.overrides = {}
     await this.store.clearOverrides()
-    await this.afterStateChange(wasEnabled)
+    await this.afterStateChange(before)
     return this.getState()
   }
 
@@ -131,6 +177,7 @@ export class Service {
 
   async getRewrite(input: { sessionID: string; messageID?: string; retry?: boolean }): Promise<RewriteView> {
     const { sessionID } = input
+    const retry = input.retry === true
     const messageID = input.messageID ?? this.latestInMemory.get(sessionID) ?? (await this.store.getLatest(sessionID))
     if (!messageID) return { status: "none" }
 
@@ -138,21 +185,78 @@ export class Service {
     if (pending) return { status: "pending", messageID, startedAt: pending.startedAt }
 
     const stored = await this.store.getRewrite(sessionID, messageID)
-    if (stored && !(input.retry && stored.status !== "ready")) return viewOf(messageID, stored)
+    if (stored && !(retry && stored.status !== "ready")) return viewOf(messageID, stored)
     if (!stored && input.messageID === undefined) return { status: "none" }
 
-    if (!this.getState().settings.enabled) return { status: "skipped", messageID, reason: "claudish is off" }
+    if (!retry && !this.getState().settings.enabled) return { status: "skipped", messageID, reason: "claudish is off" }
     const text = await this.deps.text.take(sessionID, messageID)
     if (text === undefined) {
       return { status: "skipped", messageID, reason: "the message text is no longer available" }
     }
-    this.schedule(sessionID, messageID, text, false)
+    return this.admit(sessionID, messageID, text, { supersede: false, force: retry })
+  }
+
+  private async afterStateChange(before: Settings): Promise<void> {
+    const after = this.getState().settings
+    if (before.enabled && !after.enabled) this.abortAll()
+    await this.safely(() => this.deps.publishState())
+    if (after.enabled && rewriteKey(before) !== rewriteKey(after)) {
+      void this.rescheduleLatest().catch((error: unknown) => this.log(`claudish: rescheduling failed: ${errorMessage(error)}`))
+    }
+  }
+
+  /** Re-runs the newest message of every session so the panel reflects the changed style, language or model. */
+  private async rescheduleLatest(): Promise<void> {
+    const pointers = await this.store.latestPointers()
+    for (const [sessionID, messageID] of this.latestInMemory) pointers.set(sessionID, messageID)
+    for (const [sessionID, messageID] of pointers) {
+      const text = await this.deps.text.take(sessionID, messageID)
+      if (text === undefined) continue
+      await this.store.deleteRewrite(sessionID, messageID)
+      this.dedupe.forget(messageID)
+      this.counters.rescheduled++
+      await this.admit(sessionID, messageID, text, { supersede: true, force: false })
+    }
+  }
+
+  /** Applies the prose gate and the model requirement, then schedules the rewrite. */
+  private async admit(
+    sessionID: string,
+    messageID: string,
+    text: string,
+    mode: { supersede: boolean; force: boolean },
+  ): Promise<RewriteView> {
+    const settings = this.getState().settings
+    if (!mode.force && !passesGate(text, settings.minChars)) {
+      this.counters.skippedShort++
+      return this.commitSkipped(sessionID, messageID, SHORT_REASON, mode.supersede)
+    }
+    if (settings.provider !== "stub" && settings.model === "") {
+      this.counters.skippedNoModel++
+      return this.commitSkipped(sessionID, messageID, NO_MODEL_REASON, mode.supersede)
+    }
+    this.schedule(sessionID, messageID, text, mode.supersede)
     return { status: "pending", messageID, startedAt: this.pending.get(messageID)?.startedAt ?? this.now() }
   }
 
-  private async afterStateChange(wasEnabled: boolean): Promise<void> {
-    if (wasEnabled && !this.getState().settings.enabled) this.abortAll()
-    await this.safely(() => this.deps.publishState())
+  private async commitSkipped(sessionID: string, messageID: string, reason: string, supersede: boolean): Promise<RewriteView> {
+    const settings = this.getState().settings
+    const generation = this.generation(sessionID)
+    if (supersede) this.cancelSessionJobs(sessionID)
+    await this.store.putRewrite(sessionID, messageID, {
+      status: "skipped",
+      reason,
+      provider: settings.provider,
+      model: settings.model,
+      at: this.now(),
+    })
+    if (generation !== this.generation(sessionID)) {
+      await this.store.clearSession(sessionID)
+      return { status: "none" }
+    }
+    this.latestInMemory.set(sessionID, messageID)
+    await this.publish(sessionID, messageID, "skipped")
+    return { status: "skipped", messageID, reason }
   }
 
   private async onStepEnded(event: Extract<NormalizedEvent, { kind: "stepEnded" }>): Promise<void> {
@@ -174,7 +278,7 @@ export class Service {
       this.counters.skippedNoText++
       return
     }
-    this.schedule(sessionID, messageID, text, true)
+    await this.admit(sessionID, messageID, text, { supersede: true, force: false })
   }
 
   private schedule(sessionID: string, messageID: string, text: string, supersede: boolean): void {
@@ -210,15 +314,23 @@ export class Service {
 
     let record: StoredRewrite
     try {
-      const provider = this.deps.provider(settings.provider)
+      const provider = this.deps.provider(settings.provider, settings)
       if (!provider) throw new ProviderError("unreachable", `unknown provider "${settings.provider}"`)
-      const result = await provider.rewrite({ text: job.text, model: settings.model, signal })
+      const question = await this.deps.question?.find(sessionID, messageID)
+      const promptFileText = settings.promptFile === "" ? undefined : await this.deps.readFile?.(settings.promptFile)
+      const system = buildSystemPrompt({
+        style: settings.style,
+        language: settings.language,
+        promptFileText,
+        question,
+      })
+      const result = await provider.rewrite({ text: job.text, system, model: settings.model, signal })
       const text = result.text.trim()
       if (text.length === 0) throw new ProviderError("empty", "empty rewrite")
       record = {
         status: "ready",
         text,
-        ...(result.label === undefined ? {} : { label: result.label }),
+        label: labelFor(settings.style, settings.language),
         provider: settings.provider,
         model: settings.model,
         at: this.now(),
@@ -231,7 +343,10 @@ export class Service {
       }
       record = {
         status: "failed",
-        reason: error instanceof ProviderError ? FAILURE_REASONS[error.kind] : `unexpected error: ${errorMessage(error)}`,
+        reason:
+          error instanceof ProviderError
+            ? (error.userMessage ?? failureReason(error.kind, settings))
+            : `unexpected error: ${errorMessage(error)}`,
         provider: settings.provider,
         model: settings.model,
         at: this.now(),
@@ -273,15 +388,19 @@ export class Service {
     }
   }
 
-  private async dropSession(sessionID: string): Promise<void> {
-    this.generations.set(sessionID, this.generation(sessionID) + 1)
+  private cancelSessionJobs(sessionID: string): void {
     this.scheduler.cancelSession(sessionID)
-    this.latestInMemory.delete(sessionID)
     for (const [messageID, pending] of [...this.pending]) {
       if (pending.sessionID !== sessionID) continue
       this.pending.delete(messageID)
       void this.publish(sessionID, messageID, "none")
     }
+  }
+
+  private async dropSession(sessionID: string): Promise<void> {
+    this.generations.set(sessionID, this.generation(sessionID) + 1)
+    this.cancelSessionJobs(sessionID)
+    this.latestInMemory.delete(sessionID)
     // The revert event names only its target message and not which later messages it removed,
     // so every record of the session is dropped rather than risk showing a reverted answer.
     await this.store.clearSession(sessionID)
@@ -311,6 +430,8 @@ function viewOf(messageID: string, record: StoredRewrite): RewriteView {
     ...(record.text === undefined ? {} : { text: record.text }),
     ...(record.label === undefined ? {} : { label: record.label }),
     ...(record.reason === undefined ? {} : { reason: record.reason }),
+    provider: record.provider,
+    model: record.model,
   }
 }
 

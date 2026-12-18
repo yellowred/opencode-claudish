@@ -1,7 +1,7 @@
 import type { Plugin } from "@opencode/plugin/tui"
 import type { SyntaxStyle } from "@opentui/core"
 import { createEffect, createResource, createSignal, Match, onCleanup, Show, Switch } from "solid-js"
-import type { RewriteView } from "../protocol.js"
+import { SHORT_REASON, type RewriteView } from "../protocol.js"
 import type { Model } from "./model.js"
 
 export const PANEL_NAME = "claudish.rewrite"
@@ -46,9 +46,12 @@ export function RewritePanel(props: {
         <text fg={muted()}>claudish · plain-English rewrite</text>
         <Switch>
           <Match when={view().status === "ready"}>
-            <markdown content={view().text ?? ""} syntaxStyle={props.syntaxStyle} fg={base()} streaming={false} />
             <Show when={view().label}>
-              <text fg={muted()}>{`provider: ${view().label}`}</text>
+              <markdown content={view().label ?? ""} syntaxStyle={props.syntaxStyle} fg={base()} streaming={false} />
+            </Show>
+            <markdown content={view().text ?? ""} syntaxStyle={props.syntaxStyle} fg={base()} streaming={false} />
+            <Show when={view().provider}>
+              <text fg={muted()}>{[view().provider, view().model].filter(Boolean).join(" · ")}</text>
             </Show>
           </Match>
           <Match when={view().status === "pending"}>
@@ -61,6 +64,9 @@ export function RewritePanel(props: {
           </Match>
           <Match when={view().status === "skipped"}>
             <text fg={base()}>{`Skipped: ${view().reason ?? "no reason given"}`}</text>
+            <Show when={view().reason === SHORT_REASON}>
+              <text fg={muted()}>Run /claudish retry to rewrite it anyway.</text>
+            </Show>
           </Match>
           <Match when={true}>
             <text fg={base()}>No rewrite yet.</text>

@@ -1,8 +1,7 @@
 import type { Plugin } from "@opencode/plugin/tui"
 import type { Model } from "./model.js"
 import { PANEL_NAME } from "./panel.js"
-
-const USAGE = "Usage: /claudish [panel|on|off|reset|retry]"
+import { describeSetting, parseCommand, USAGE } from "./parse.js"
 
 export function registerCommand(context: Plugin.Context, model: Model): void {
   const toast = (message: string, variant: "info" | "success" | "error" = "info") =>
@@ -14,17 +13,15 @@ export function registerCommand(context: Plugin.Context, model: Model): void {
   }
 
   const run = async (input: string | undefined): Promise<void> => {
-    const argument = (input ?? "").trim().split(/\s+/)[0] ?? ""
+    const command = parseCommand(input)
     try {
-      switch (argument) {
-        case "":
+      switch (command.kind) {
         case "panel":
           if (!context.ui.panel.open(PANEL_NAME)) toast("Open a session first to show the panel.", "error")
           return
-        case "on":
-        case "off":
-          await model.setEnabled(argument === "on")
-          toast(`Rewrites are ${argument}.`, "success")
+        case "enabled":
+          await model.setEnabled(command.enabled)
+          toast(`Rewrites are ${command.enabled ? "on" : "off"}.`, "success")
           return
         case "reset":
           await model.resetOverrides()
@@ -37,8 +34,13 @@ export function registerCommand(context: Plugin.Context, model: Model): void {
           context.ui.panel.open(PANEL_NAME)
           return
         }
-        default:
-          toast(USAGE, "error")
+        case "override": {
+          const state = await model.setOverride(command.patch)
+          toast(state ? describeSetting(state, command.key) : "Saved.", "success")
+          return
+        }
+        case "invalid":
+          toast(command.message, "error")
       }
     } catch (error) {
       toast(error instanceof Error ? error.message : String(error), "error")

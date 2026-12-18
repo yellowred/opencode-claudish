@@ -1,8 +1,11 @@
+import { readFile } from "node:fs/promises"
 import { Plugin } from "@opencode/plugin"
 import { parseGetRewriteInput, parseOverridePatch } from "./protocol.js"
 import { Claudish } from "./rpc.js"
 import { SUBSCRIBED_EVENT_TYPES } from "./server/events.js"
+import { OllamaProvider } from "./server/ollama.js"
 import { StubProvider } from "./server/provider.js"
+import { ContextQuestionSource } from "./server/question.js"
 import { Service } from "./server/service.js"
 import { Store, type KeyValue } from "./server/store.js"
 import {
@@ -29,6 +32,8 @@ export default Plugin.define({
       new AuthoritativeTextSource(fromContext),
     ])
 
+    const readContext = (sessionID: string) => ctx.session.context({ sessionID })
+
     const abort = new AbortController()
     let events: { emit: (name: "rewriteUpdated" | "stateUpdated", data: Record<string, unknown>) => Promise<void> } | undefined
 
@@ -38,7 +43,13 @@ export default Plugin.define({
       feed: buffered,
       options: ctx.options,
       location: ctx.location.directory,
-      provider: (id) => (id === "stub" ? new StubProvider() : undefined),
+      question: new ContextQuestionSource(readContext),
+      readFile: (path) => readFile(path, "utf8").catch(() => undefined),
+      provider: (id, settings) => {
+        if (id === "stub") return new StubProvider()
+        if (id === "ollama") return new OllamaProvider({ baseUrl: settings.ollamaUrl, timeoutMs: settings.timeoutMs })
+        return undefined
+      },
       publishRewrite: (sessionID, messageID, status) => events?.emit("rewriteUpdated", { sessionID, messageID, status }),
       publishState: () => events?.emit("stateUpdated", {}),
       log,

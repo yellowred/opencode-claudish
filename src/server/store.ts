@@ -1,3 +1,4 @@
+import { isStyle } from "../core/prompt.js"
 import type { Overrides } from "../protocol.js"
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json }
@@ -23,10 +24,12 @@ export interface StoredRewrite {
   at: number
 }
 
+const SESSION_PREFIX = "session/"
+
 export const keys = {
   rewrite: (sessionID: string, messageID: string) => `rewrite/${sessionID}/${messageID}`,
   rewritePrefix: (sessionID: string) => `rewrite/${sessionID}/`,
-  latest: (sessionID: string) => `session/${sessionID}/latest`,
+  latest: (sessionID: string) => `${SESSION_PREFIX}${sessionID}/latest`,
   overrides: "overrides",
 } as const
 
@@ -64,6 +67,32 @@ export class Store {
     await this.write(keys.latest(sessionID), messageID)
   }
 
+  async deleteRewrite(sessionID: string, messageID: string): Promise<void> {
+    await this.erase(keys.rewrite(sessionID, messageID))
+  }
+
+  /** Every session that has a latest-rewrite pointer, durable or held in memory. */
+  async latestPointers(): Promise<Map<string, string>> {
+    const pointers = new Map<string, string>()
+    const suffix = "/latest"
+    const accept = (key: string, value: Json | undefined) => {
+      if (typeof value !== "string" || !key.endsWith(suffix)) return
+      pointers.set(key.slice(SESSION_PREFIX.length, key.length - suffix.length), value)
+    }
+    try {
+      let after: string | undefined
+      do {
+        const page = await this.kv.scan({ prefix: SESSION_PREFIX, ...(after === undefined ? {} : { after }), limit: 200 })
+        for (const entry of page.entries) accept(entry.key, entry.value)
+        after = page.next
+      } while (after !== undefined)
+    } catch (error) {
+      this.warn("scan", error)
+    }
+    for (const [key, value] of this.memory) if (key.startsWith(SESSION_PREFIX)) accept(key, value)
+    return pointers
+  }
+
   async getLatest(sessionID: string): Promise<string | undefined> {
     const value = await this.read(keys.latest(sessionID))
     return typeof value === "string" ? value : undefined
@@ -72,8 +101,13 @@ export class Store {
   async getOverrides(): Promise<Overrides> {
     const value = await this.read(keys.overrides)
     if (typeof value !== "object" || value === null || Array.isArray(value)) return {}
-    const enabled = value["enabled"]
-    return typeof enabled === "boolean" ? { enabled } : {}
+    const { enabled, style, language, model } = value
+    return {
+      ...(typeof enabled === "boolean" ? { enabled } : {}),
+      ...(isStyle(style) ? { style } : {}),
+      ...(typeof language === "string" && language !== "" ? { language } : {}),
+      ...(typeof model === "string" && model !== "" ? { model } : {}),
+    }
   }
 
   async putOverrides(overrides: Overrides): Promise<void> {
