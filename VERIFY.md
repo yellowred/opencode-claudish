@@ -1,4 +1,4 @@
-# Platform checklist (phases 1 and 2)
+# Platform checklist (phases 1 to 3)
 
 Evidence labels:
 
@@ -19,13 +19,13 @@ The probe starts two project directories (two locations) in one private server, 
 **Is `ctx.storage` scoped per location or global?** RUNTIME-CONFIRMED: global per plugin id. Instance B (different location, different project id) read a marker that instance A had written. The docs say "scoped to the plugin".
 
 - Keys `rewrite/<sessionID>/<messageID>` and `session/<sessionID>/latest` are safe because session ids are unique.
-- The `overrides` key is shared by every location. Each instance caches it at setup, so an override set through one location's RPC reaches another location's instance only after its next restart. Unresolved; a later phase should re-read the key or publish a cross-instance event.
+- The `overrides` key is shared by every location. Each instance caches it at setup, so an override set through one location's RPC reaches another location's instance only after its next restart. Phase 3 re-reads the key; see "Override propagation" below.
 
 ## Step events
 
-**Does `session.step.ended` fire exactly once per assistant message?** RUNTIME-CONFIRMED for single-step turns (one `step.started`, one `text.ended`, one `step.ended` per assistant message, in both projects). UNKNOWN for multi-step turns with tool calls. The schema gives every step its own `assistantMessageID`, so each step would produce its own `step.ended`. Manual step: run a prompt that makes the agent call a tool, then count `session.step.ended` events per `assistantMessageID` (the probe plugin's `report` RPC lists them). The service already ignores repeats of an id.
+**Does `session.step.ended` fire exactly once per assistant message?** RUNTIME-CONFIRMED for single-step turns (one `step.started`, one `text.ended`, one `step.ended` per assistant message, in both projects). Multi-step turns with tool calls are answered under "Phase 3 probe results" below.
 
-**Does its payload include a `files` field, and is it populated?** CODE-INSPECTED: `files?: RelativePath[]` is optional on both `session.step.ended` and `session.step.failed`. RUNTIME-CONFIRMED: absent from the payload of a text-only step; observed keys were `assistantMessageID, cost, finish, rawFinish, sessionID, tokens`. UNKNOWN whether it is populated after a file edit. Manual step: have the agent edit a file and read `data.files` from the probe report. The plugin does not use the field.
+**Does its payload include a `files` field, and is it populated?** CODE-INSPECTED: `files?: RelativePath[]` is optional on both `session.step.ended` and `session.step.failed`. RUNTIME-CONFIRMED: absent from the payload of a text-only step; observed keys were `assistantMessageID, cost, finish, rawFinish, sessionID, tokens`. Whether it is populated after a file write is answered under "Phase 3 probe results" below. The plugin does not use the field.
 
 **What does an interrupted step emit?** RUNTIME-CONFIRMED (interrupt sent while the mock model was mid-stream): `session.step.started`, `session.text.ended` carrying the partial text, `session.step.failed`, then `session.execution.interrupted` with `reason: "user"`. No `session.step.ended`. The server part therefore never schedules a rewrite for an interrupted step, and drops its buffered partial text on `step.failed`. `session.execution.interrupted` itself only discards buffered text of steps that never ended.
 
@@ -69,3 +69,24 @@ Nothing in this section was run against a live ollama; none was installed or sta
 - **What do user messages in `ctx.session.context` look like?** CODE-INSPECTED: `SessionMessageUser` has `type: "user"` and a string `text`. The smoke test exercises the call against a real server but the stub provider ignores the question, so whether the question is found at runtime is UNKNOWN. Manual step: with `provider: "ollama"` and a request logger in front of ollama, check the system prompt for "For context, the user asked the assistant".
 - **Re-rewrite on a style, language or model change** reschedules the newest message of every session with a stored pointer. Plugin storage is global per plugin id (see above), so an instance may also re-run sessions from other locations, if `ctx.session.context` can read them. UNKNOWN whether it can.
 - **Language and `session.context`**: the original also reads a `language` key from `.claude/settings*.json`; this port does not (OpenCode has no such key). Only the `language` option and `/claudish language` apply.
+
+## Phase 3 probe results
+
+Host `opencode` v2.4.6, Node 24, `PROBE_SLEEP_MS=1000 npm run probe`. The probe's mock model now answers a prompt containing `TOOL` with one prose delta plus a `write` tool call (`finish_reason: "tool_calls"`) and, when the last message has `role: "tool"`, with final prose (`stop`). The session is created with an allow-everything permission rule; no `permission.asked` event was seen.
+
+- **`session.step.ended` cardinality on a tool-call turn.** RUNTIME-CONFIRMED: every step has its own `assistantMessageID`, and each fires `step.ended` exactly once. The tool-call turn produced two assistant messages: the first (`...SolMT2`) with `finish: "tool-calls"` after the model's prose and the tool call, the second (`...Ud3DQE`) with `finish: "stop"` and the final prose. Observed order: `step.started(M1)`, `tool.called(M1)`, `text.ended(M1, #0)`, `tool.success(M1)`, `step.ended(M1, tool-calls)`, `step.started(M2)`, `text.ended(M2, #0)`, `step.ended(M2, stop)`. A shared id across steps was not observed. The shared-id case stays unit-tested only, because a different host version could change it.
+- **Ordinal behavior.** RUNTIME-CONFIRMED: `session.text.ended.ordinal` starts at 0 in each assistant message (M1 #0, M2 #0). With one text part per step, restart-versus-continue cannot be told apart in a shared-id turn, since no turn shared an id. UNKNOWN for a step that streams several text parts; manual step: a mock reply with two text blocks separated by a reasoning part, then compare ordinals.
+- **`files` after a write.** RUNTIME-CONFIRMED absent: the `step.ended` of the step that called `write` (and succeeded, `tool.success` seen) carried no `files` key. UNKNOWN for `edit`, which the probe did not use because the mock prefers `write`; manual step: make the mock prefer `edit` against an existing file.
+- **`finish` presence.** RUNTIME-CONFIRMED present on every observed `step.ended` (`stop`, `tool-calls`) on host 2.4.6. The server part treats a missing or unparseable `finish` as ambiguous (see "Multi-step admission").
+- **Cross-instance `rpc.*` events.** RUNTIME-CONFIRMED: instance A emitted `rpc.probe.ping`; the subscription `ctx.event.subscribe({ types: ["rpc.probe.ping"] })` in instance B (a different location) received it, stamped with A's `location.directory`. Instance A received its own event too.
+- **Storage backing.** RUNTIME-CONFIRMED: plugin storage lives in the host's SQLite database (`opencode/opencode.db` with `-wal` and `-shm` files under `XDG_DATA_HOME`), not in per-key files and not in a plugin-specific JSON monolith. Three `set` calls writing 30,000 payload bytes grew only the write-ahead log (by about 74 KB) and left the main database file the same size, so a `set` appends to the WAL and does not rewrite a whole-store file. UNKNOWN whether all keys of a plugin share one table row (a rewritten blob) or one row per key; manual step: `sqlite3 opencode.db` against a temp `XDG_DATA_HOME` after the probe, and list the plugin storage table.
+
+## Multi-step admission
+
+A turn with tool calls produces one assistant message per step. A step that finishes with `tool-calls` is not the end of the answer, so the server part does not rewrite it, does not record it, and discards its buffered text (the panel shows one record per session, and narration that a later step replaces would be rewritten unread). Counted as `skippedToolStep`.
+
+A `session.step.ended` whose `finish` is missing or not a string is counted as `skippedAmbiguousFinish`: no record, no sighting consumed, buffered text kept, so a later `stop` for the same message still admits and `/claudish retry` still works. `finish` was runtime-observed present on every step on host 2.4.6, so this tightening affects only a host that stops sending it. The earlier behavior (treating it as `"unknown"` and rewriting) is gone.
+
+## Override propagation
+
+The `overrides` key is shared by every location (see above). Each instance now re-reads it every 5 seconds and before each admission, so a change propagates in about 5 seconds plus latency. Cross-instance `rpc.*` event delivery is confirmed (above), so a refresh on `rpc.claudish.stateUpdated` stamped with another directory is wired as a latency optimization on top of the poll.
