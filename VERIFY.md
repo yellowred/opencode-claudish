@@ -37,7 +37,7 @@ The probe starts two project directories (two locations) in one private server, 
 
 ## TUI
 
-**Does `context.ui.panel.open` move keyboard focus?** UNKNOWN. CODE-INSPECTED only: `open(name, { presentation? }): boolean` returns false outside a session. The panel input has `focused` and a `focus()` action, and the docs say the host owns "sizing, focus, and full-screen presentation" and that a panel's keymap layers are active "only while the panel owns input". That suggests focus is tracked separately from opening, but nothing states whether `open` sets it. Manual step: run `/claudish panel` in a session, type a character, and see whether it reaches the prompt or the panel; then print `panel.focused` from the render input (add it to the panel's header text).
+**Does `context.ui.panel.open` move keyboard focus?** RUNTIME-CONFIRMED (host v2.4.6, real TUI driven through tmux by `scripts/smoke-tui.mjs`): yes. While the claudish panel is open, typed characters do not reach the composer. `pane.focus.left` (`ctrl+x left` by default) returns focus to the session pane. Escape does not close the panel, and no palette command closes it.
 
 ## Sessions
 
@@ -56,7 +56,7 @@ The probe starts two project directories (two locations) in one private server, 
 - The published docs and the installed host differ: the host in use is v2.4.6, the latest package is 2.6.3. The smoke test passes with package 2.6.3 types against host 2.4.6.
 - Event subscriptions are live only. Messages completed while the plugin was not loaded have no buffered text and get no automatic rewrite.
 - `opencode serve` prints a generated password and requires HTTP Basic auth (`opencode:<password>`); the smoke test reads it from the server's startup log. Configuring `OPENCODE_SERVER_PASSWORD` is reported to be broken on v2 (anomalyco/opencode#45856), so the scripts do not set it.
-- The TUI part (`src/tui.tsx`, `src/tui/*`) is typechecked but has not been run in a real TUI. Manual check: load the plugin in a project's `opencode.json`, start `opencode --standalone` there, send a prompt, run `/claudish panel`, and confirm the stub rewrite appears, the footer shows `claudish: on`, and `/claudish off` / `/claudish on` toggles it.
+- The TUI part (`src/tui.tsx`, `src/tui/*`) now runs in a real TUI under `scripts/smoke-tui.mjs` (tmux + `opencode --standalone`, host v2.4.6). RUNTIME-CONFIRMED there: the panel shows the stub rewrite with its label and provider, the footer chip resolves to `claudish: on` without navigation and flips on `/claudish off` / `/claudish on` without remounting, and an open panel refreshes when a style change reschedules the rewrite. The first run caught a real bug, recorded under "Solid runtime copies" below.
 
 ## Phase 2: ollama and prompts
 
@@ -99,4 +99,8 @@ Rescheduling deliberately narrows phase 2's "every session with a pointer": it c
 
 ## Failure notices
 
-The TUI toasts from `rewriteUpdated` event payloads only (`kind`, `reason`, `provider`, `model`), so it behaves the same against an in-process server part and the shared background service. UNKNOWN, manual steps: (1) that `context.ui.toast.show` without `sessionID` does not move focus in a real TUI; (2) that the event delivered to `rpc.events.on` carries `location.directory` in a real TUI (the probe confirmed it for `ctx.event.subscribe` in a plugin, and the client's event type declares `location`). The TUI part has still not been run in a real TUI. Manual check: set `provider: "ollama"` with no ollama running, send a prompt, and confirm one toast, then none for further failures.
+The TUI toasts from `rewriteUpdated` event payloads only (`kind`, `reason`, `provider`, `model`), so it behaves the same against an in-process server part and the shared background service. RUNTIME-CONFIRMED in a real TUI (`scripts/smoke-tui.mjs` scenario B, host v2.4.6, `provider: "ollama"` against a closed port): one toast naming the provider and model appears on the first failure, dismisses itself, does not take focus (the next prompt typed straight into the composer), and further failures of the same provider, model and kind toast nothing. The panel keeps the full failure detail. STILL UNKNOWN: whether the event delivered to `rpc.events.on` carries `location.directory` in a real TUI — the smoke runs one location only, so the filter never had to reject anything. Manual step: two projects in one server, fail a rewrite in one, and confirm the other's TUI stays quiet.
+
+## Solid runtime copies
+
+RUNTIME-CONFIRMED (transpile cache of the running host plus the behavior above): the host compiles plugin `.tsx`/`.jsx` modules with the Solid JSX transform and rewrites their `solid-js` and `@opentui/*` imports to its own runtime (`opentui:runtime-module:*`). A plain `.ts` module keeps its `solid-js` import from the plugin's own `node_modules` — a second, separate Solid runtime. Signals created in the second runtime render their current value in host components but never subscribe: the footer chip froze at its mount-time value and the open panel never refetched on `rewriteUpdated`, while every imperative path (commands, toasts, RPC calls) worked. Fixed by keeping every runtime `solid-js` import in `.tsx` files (`src/tui/model.tsx` is `.tsx` without JSX for exactly this reason); `test/tui-runtime-imports.test.ts` guards it. Worth reporting upstream: the host's own second loader intends to rewrite package imports in `.ts` files too, but it missed a local one.

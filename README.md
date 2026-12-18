@@ -74,23 +74,27 @@ src/tui.tsx           TUI part entry
 src/tui/              panel, footer chip, /claudish command, RPC model and failure-notice wiring
 test/                 unit tests (vitest)
 scripts/smoke-e2e.mjs end-to-end check against a private opencode server
+scripts/smoke-tui.mjs  real-TUI check: drives `opencode --standalone` in a detached tmux session
 scripts/probe-platform.mjs  runtime probes behind VERIFY.md
 scripts/capture-parity.mjs  regenerates test/fixtures/parity.json from the original rewrite.sh
 ```
 
 ## Development
 
-Node 20 or newer (the scripts were run on Node 22).
+Node 22 or newer (`@opencode/client` uses `Promise.withResolvers`).
 
 ```bash
 npm install
 npm run typecheck
 npm test
-npm run smoke    # needs the `opencode` CLI on PATH
-npm run probe    # optional; prints what the platform does as JSON
+npm run smoke       # needs the `opencode` CLI on PATH
+npm run smoke:tui   # also needs tmux; drives a real TUI
+npm run probe       # optional; prints what the platform does as JSON
 ```
 
 The smoke test starts `opencode serve` on a random port with temporary `XDG_*` directories and a temporary project, so it does not touch your OpenCode configuration or the background service. It loads this checkout by absolute path, sends one prompt to a local mock model, and checks that exactly one stub rewrite exists while the message history is unchanged.
+
+The TUI smoke test runs `opencode --standalone` in a detached tmux session (never on your screen) with the same isolation, and checks the panel, the footer chip, the `/claudish` toggles, the failure-notice toasts and the panel's focus behavior by sending keys and reading the pane. `KEEP=1 npm run smoke:tui` keeps the tmux sessions and temp roots for inspection.
 
 ## Using it from a local checkout
 
