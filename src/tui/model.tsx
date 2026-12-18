@@ -1,3 +1,6 @@
+// .tsx with no JSX on purpose: the host swaps "solid-js" for its own Solid runtime only in .tsx/.jsx
+// files. In a .ts file these signals would belong to a second Solid copy, and the host's components
+// would read them without subscribing (the chip and panel would freeze at their mount-time values).
 import type { OpenCodeClient } from "@opencode/client"
 import { createSignal, type Accessor } from "solid-js"
 import {
