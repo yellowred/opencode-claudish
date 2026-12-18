@@ -67,7 +67,7 @@ Nothing in this section was run against a live ollama; none was installed or sta
 - **Is `prompt_eval_count` a reliable signal for silently dropped input?** UNKNOWN. The guard compares the user text's length / 4 against `prompt_eval_count * 1.5`. The system prompt only adds to the count, so a long message that fit is not flagged. The risk is the other direction: if ollama reuses its prompt cache (for example when a retry sends an identical prompt) it may report a much smaller `prompt_eval_count` or omit it, and a retry of a long message could be reported as truncated. Manual step: send the same long request twice and compare `prompt_eval_count`; a missing or zero value is ignored by the guard.
 - **Does the 404 mapping to "model not pulled" hold?** UNKNOWN against a live server. Mapped from the original's `grep -i 'not found'` plus HTTP 404, which ollama uses for an unknown model. A 404 from a wrong `ollamaUrl` path would be reported the same way.
 - **What do user messages in `ctx.session.context` look like?** CODE-INSPECTED: `SessionMessageUser` has `type: "user"` and a string `text`. The smoke test exercises the call against a real server but the stub provider ignores the question, so whether the question is found at runtime is UNKNOWN. Manual step: with `provider: "ollama"` and a request logger in front of ollama, check the system prompt for "For context, the user asked the assistant".
-- **Re-rewrite on a style, language or model change** reschedules the newest message of every session with a stored pointer. Plugin storage is global per plugin id (see above), so an instance may also re-run sessions from other locations, if `ctx.session.context` can read them. UNKNOWN whether it can.
+- **Re-rewrite on a style, language or model change** reschedules, from phase 3 on, only sessions this process admitted or served and whose stored pointer names this instance's directory (see "Session ownership" below). Whether `ctx.session.context` can read another location's sessions is therefore no longer relevant to rescheduling; it stays UNKNOWN.
 - **Language and `session.context`**: the original also reads a `language` key from `.claude/settings*.json`; this port does not (OpenCode has no such key). Only the `language` option and `/claudish language` apply.
 
 ## Phase 3 probe results
@@ -90,3 +90,13 @@ A `session.step.ended` whose `finish` is missing or not a string is counted as `
 ## Override propagation
 
 The `overrides` key is shared by every location (see above). Each instance now re-reads it every 5 seconds and before each admission, so a change propagates in about 5 seconds plus latency. Cross-instance `rpc.*` event delivery is confirmed (above), so a refresh on `rpc.claudish.stateUpdated` stamped with another directory is wired as a latency optimization on top of the poll.
+
+## Session ownership
+
+The latest pointer `session/<id>/latest` holds `{ messageID, directory }`. Phase 2 wrote a bare message id string; it still parses, carries no directory, is readable by every location, is rescheduled by none, and is claimed (rewritten with the claimant's directory) by the first on-demand admission, such as `/claudish retry`. An on-demand admission that finds another directory answers with a skipped view and writes nothing (`skippedNotOwner`).
+
+Rescheduling deliberately narrows phase 2's "every session with a pointer": it covers only sessions in this process's in-memory latest map (admitted, or read through the panel's `getRewrite`) whose stored pointer names this directory. A session whose first record has not landed yet has no pointer and counts as owned, because only this instance admits for its own location.
+
+## Failure notices
+
+The TUI toasts from `rewriteUpdated` event payloads only (`kind`, `reason`, `provider`, `model`), so it behaves the same against an in-process server part and the shared background service. UNKNOWN, manual steps: (1) that `context.ui.toast.show` without `sessionID` does not move focus in a real TUI; (2) that the event delivered to `rpc.events.on` carries `location.directory` in a real TUI (the probe confirmed it for `ctx.event.subscribe` in a plugin, and the client's event type declares `location`). The TUI part has still not been run in a real TUI. Manual check: set `provider: "ollama"` with no ollama running, send a prompt, and confirm one toast, then none for further failures.

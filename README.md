@@ -6,13 +6,20 @@ This is an OpenCode port of [gvzdv/claudish-to-english](https://github.com/gvzdv
 
 ## Status
 
-Phase 2, core rewrite. The plugin now ships an **Ollama provider** alongside the stub, with the original plugin's prompts, styles, language handling, custom prompt file, prose threshold and labels. The **stub is still the default provider**, so a fresh install makes no network calls until you opt in.
+Phase 3, pipeline and notices, on top of phase 2's core rewrite. The plugin ships an **Ollama provider** alongside the stub, with the original plugin's prompts, styles, language handling, custom prompt file, prose threshold and labels. The **stub is still the default provider**, so a fresh install makes no network calls until you opt in.
 
 - **Styles** (`tldr`, `5y`, `caveman`) replace the base prompt; the default is a plain-language rewrite in the message's own language.
 - **Language** appends "write the rewrite in <language>"; a **prompt file** replaces the whole prompt, language line included. In both cases the note that "I" is the assistant and "you" is the user is always appended, and the user's last question (first 800 characters) is passed as context.
 - **Prose threshold** (`minChars`, default 200): answers with fewer non-space characters outside fenced code, counted in Unicode characters, are not rewritten. The panel shows them as skipped, and `/claudish retry` rewrites one anyway.
 - A rewrite is discarded rather than shown when ollama reports `done_reason: "length"`, or when `prompt_eval_count` is far below what the input needs (ollama silently dropped part of the input beyond the model's context window).
-- Changing the style, language or model re-runs the newest message of every session.
+- Changing the style, language or model re-runs the newest message of the sessions this instance has used since it started (it admitted a rewrite for them, or the panel read them) and that its own location owns. Sessions that only exist in storage are not touched: storage is shared by every location and outlives the process, so a style change must not queue weeks of old sessions. A session that nothing has used since the instance started is rewritten on demand with `/claudish retry`.
+
+### Phase 3 behavior
+
+- **Tool-call turns.** An assistant turn that calls tools produces one assistant message per step. A step that ends in tool calls is never rewritten, and its text is discarded: the panel shows one record per session, so narration that the final step would replace unread is not rewritten. Only the step that finishes the turn (`stop`) is. This deviates from the original, which rewrote the text of every stop of the turn. A step whose `finish` is missing is not rewritten automatically either; `/claudish retry` rewrites it.
+- **Session ownership.** The latest-rewrite pointer records the directory of the location that owns the session. Only the owner reschedules it, and `/claudish retry` from another location answers "the session belongs to another location" instead of writing a second record. Pointers written by phase 2 carry no directory; no location reschedules them, and the first location to rewrite one on demand claims it.
+- **Override propagation.** Overrides are stored once and shared by every location. Each instance re-reads them every 5 seconds, before each new rewrite, and when another location reports a change, so a change made in one project reaches the others in about 5 seconds plus latency. A change adopted this way has the same effects as a local one: disabling aborts running rewrites and a changed style, language or model reschedules. A failed read keeps the cached overrides; a failed write applies the change locally and retries it on the next refresh.
+- **Failure notices.** When rewrites fail, the TUI shows one toast naming the provider and model and why, then stays quiet until a rewrite succeeds. The same provider, model and failure kind toasts at most once every 10 minutes, nothing is shown while the claudish panel is open or while claudish is off, and events of other projects are ignored. A missing model gets its own warning with the command that fixes it. Toasts never open the panel or take focus, and the panel keeps the full detail.
 
 Still roadmap: other providers (anthropic, openai, codex), display modes, per-project language from settings files. `VERIFY.md` records what has been confirmed about the platform and what is still unknown.
 
@@ -61,10 +68,10 @@ OpenCode has no hook that changes how a message is displayed, so the design is:
 src/index.ts          server part: wires events, storage and RPC
 src/rpc.ts            RPC contract (no server code)
 src/protocol.ts       shared types and input/response parsers
-src/core/             pure logic: prose gate, system prompt, labels
+src/core/             pure logic: prose gate, system prompt, labels, failure-notice decisions
 src/server/           event adapter, text sources, scheduler, provider seam + stub, ollama provider, store, service
 src/tui.tsx           TUI part entry
-src/tui/              panel, footer chip, /claudish command, RPC model
+src/tui/              panel, footer chip, /claudish command, RPC model and failure-notice wiring
 test/                 unit tests (vitest)
 scripts/smoke-e2e.mjs end-to-end check against a private opencode server
 scripts/probe-platform.mjs  runtime probes behind VERIFY.md
