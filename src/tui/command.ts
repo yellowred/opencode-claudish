@@ -46,6 +46,7 @@ export function registerCommand(context: Plugin.Context, model: Model): void {
   }
 
   context.keymap.layer(() => ({
+    mode: "global",
     commands: [
       {
         id: "claudish",

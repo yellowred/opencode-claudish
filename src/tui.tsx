@@ -9,7 +9,10 @@ export default Plugin.define({
   id: "claudish-tui",
   setup(context) {
     const model = createModel(context.client)
-    const syntaxStyle = SyntaxStyle.create(context.renderer.nativeScene)
+    const syntaxStyle = SyntaxStyle.fromStyles(
+      { default: { fg: context.theme.text.base } },
+      context.renderer.nativeScene,
+    )
 
     const disposePanel = context.ui.slot({
       append: "session.panel",
