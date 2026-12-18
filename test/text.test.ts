@@ -5,6 +5,7 @@ import {
   BufferedTextSource,
   FallbackTextSource,
   joinTextParts,
+  fetcherFromContext,
   probeMessageFetcher,
 } from "../src/server/text.js"
 import { stepEnded, textEnded } from "./helpers.js"
@@ -117,5 +118,18 @@ describe("joinTextParts", () => {
   it("trims and drops empty parts", () => {
     expect(joinTextParts([" a ", "", "  ", "b"])).toBe("a\n\nb")
     expect(joinTextParts([])).toBeUndefined()
+  })
+})
+
+describe("fetcherFromContext", () => {
+  it("returns the content of the matching assistant message only", async () => {
+    const fetcher = fetcherFromContext(async () => [
+      { id: "u1", type: "user", content: [{ type: "text", text: "question" }] },
+      { id: "a1", type: "assistant", content: [{ type: "reasoning", text: "hm" }, { type: "text", text: "answer" }] },
+    ])
+    const parts = await fetcher("s", "a1")
+    expect(await new AuthoritativeTextSource(async () => parts).take("s", "a1")).toBe("answer")
+    expect(await fetcher("s", "u1")).toBeUndefined()
+    expect(await fetcher("s", "missing")).toBeUndefined()
   })
 })

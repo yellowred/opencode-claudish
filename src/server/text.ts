@@ -152,3 +152,21 @@ export function probeMessageFetcher(session: unknown): FetchMessageParts | undef
     return parts as ReadonlyArray<MessagePart> | undefined
   }
 }
+
+export interface ContextMessage {
+  readonly id: string
+  readonly type: string
+  readonly content?: unknown
+}
+
+/** Reads one assistant message out of a session's model-context listing. */
+export function fetcherFromContext(
+  readContext: (sessionID: string) => Promise<ReadonlyArray<ContextMessage>>,
+): FetchMessageParts {
+  return async (sessionID, assistantMessageID) => {
+    const messages = await readContext(sessionID)
+    const message = messages.find((candidate) => candidate.id === assistantMessageID)
+    if (message?.type !== "assistant" || !Array.isArray(message.content)) return undefined
+    return message.content as ReadonlyArray<MessagePart>
+  }
+}

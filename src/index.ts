@@ -9,6 +9,7 @@ import {
   AuthoritativeTextSource,
   BufferedTextSource,
   FallbackTextSource,
+  fetcherFromContext,
   probeMessageFetcher,
   type TextSource,
 } from "./server/text.js"
@@ -19,10 +20,14 @@ export default Plugin.define({
     const log = (message: string) => console.warn(message)
     const store = new Store(ctx.storage as KeyValue, log)
     const buffered = new BufferedTextSource()
-    const fetchParts = probeMessageFetcher(ctx.session)
-    const text: TextSource = fetchParts
-      ? new FallbackTextSource([new AuthoritativeTextSource(fetchParts), buffered])
-      : buffered
+    const messageGet = probeMessageFetcher(ctx.session)
+    // session.context lists the whole model context, so it is only consulted when the buffer has no text.
+    const fromContext = fetcherFromContext((sessionID) => ctx.session.context({ sessionID }))
+    const text: TextSource = new FallbackTextSource([
+      ...(messageGet ? [new AuthoritativeTextSource(messageGet)] : []),
+      buffered,
+      new AuthoritativeTextSource(fromContext),
+    ])
 
     const abort = new AbortController()
     let events: { emit: (name: "rewriteUpdated" | "stateUpdated", data: Record<string, unknown>) => Promise<void> } | undefined
