@@ -7,7 +7,7 @@ import { ProviderError, type ProviderErrorKind, type RewriteProvider } from "./p
 import type { QuestionSource } from "./question.js"
 import { Scheduler } from "./scheduler.js"
 import { resolveSettings } from "./settings.js"
-import type { Store, StoredRewrite } from "./store.js"
+import type { LatestPointer, Store, StoredRewrite } from "./store.js"
 import type { EventFed, TextSource } from "./text.js"
 
 export interface ServiceDeps {
@@ -50,10 +50,19 @@ export interface Counters {
   skippedNoModel: number
   rescheduled: number
   skippedOtherLocation: number
+  /** On-demand admission refused because the session's pointer names another location. */
+  skippedNotOwner: number
+  /** Rescheduling passed over a session whose pointer is legacy or names another location. */
+  rescheduleNotOwner: number
+  /** Rescheduling passed over a session whose text was unavailable. */
+  rescheduleNoText: number
+  /** Rescheduling passed over a session that changed, or a pass that a newer one replaced, while it waited on storage. */
+  rescheduleStale: number
   discardedStale: number
 }
 
 export const NO_MODEL_REASON = "set the model option or /claudish model <name>"
+export const NOT_OWNER_REASON = "the session belongs to another location"
 
 function failureReason(kind: ProviderErrorKind, settings: Settings): string {
   switch (kind) {
@@ -92,6 +101,10 @@ export class Service {
     skippedNoModel: 0,
     rescheduled: 0,
     skippedOtherLocation: 0,
+    skippedNotOwner: 0,
+    rescheduleNotOwner: 0,
+    rescheduleNoText: 0,
+    rescheduleStale: 0,
     discardedStale: 0,
   }
 
@@ -104,6 +117,7 @@ export class Service {
   private overrides: Overrides = {}
   private epoch = 0
   private jobSeq = 0
+  private rescheduleSeq = 0
   private readonly log: (message: string) => void
   private readonly now: () => number
 
@@ -182,7 +196,7 @@ export class Service {
   async getRewrite(input: { sessionID: string; messageID?: string; retry?: boolean }): Promise<RewriteView> {
     const { sessionID } = input
     const retry = input.retry === true
-    const messageID = input.messageID ?? this.latestInMemory.get(sessionID) ?? (await this.store.getLatest(sessionID))
+    const messageID = input.messageID ?? (await this.latestMessageID(sessionID))
     if (!messageID) return { status: "none" }
 
     const pending = this.pending.get(messageID)
@@ -192,12 +206,32 @@ export class Service {
     if (stored && !(retry && stored.status !== "ready")) return viewOf(messageID, stored)
     if (!stored && input.messageID === undefined) return { status: "none" }
 
+    if (this.ownedElsewhere(await this.store.getLatestPointer(sessionID))) {
+      this.counters.skippedNotOwner++
+      return { status: "skipped", messageID, reason: NOT_OWNER_REASON }
+    }
     if (!retry && !this.getState().settings.enabled) return { status: "skipped", messageID, reason: "claudish is off" }
     const text = await this.deps.text.take(sessionID, messageID)
     if (text === undefined) {
       return { status: "skipped", messageID, reason: "the message text is no longer available" }
     }
     return this.admit(sessionID, messageID, text, { supersede: false, force: retry })
+  }
+
+  /** The session's newest message id; a stored pointer read here also marks the session as used by this process. */
+  private async latestMessageID(sessionID: string): Promise<string | undefined> {
+    const known = this.latestInMemory.get(sessionID)
+    if (known !== undefined) return known
+    const generation = this.generation(sessionID)
+    const pointer = await this.store.getLatestPointer(sessionID)
+    if (pointer && generation === this.generation(sessionID)) this.latestInMemory.set(sessionID, pointer.messageID)
+    return pointer?.messageID
+  }
+
+  /** True when the pointer names a location other than this instance's. A missing or legacy pointer can be claimed. */
+  private ownedElsewhere(pointer: LatestPointer | undefined): boolean {
+    const own = this.deps.location
+    return own !== undefined && pointer?.directory !== undefined && pointer.directory !== own
   }
 
   private async afterStateChange(before: Settings): Promise<void> {
@@ -209,14 +243,37 @@ export class Service {
     }
   }
 
-  /** Re-runs the newest message of every session so the panel reflects the changed style, language or model. */
+  /**
+   * Re-runs the newest message of the sessions this process has admitted or served and this location owns.
+   * Plugin storage is shared by every location and outlives the process, so scanning it would queue every
+   * session ever rewritten, including other locations' sessions that session.context may or may not read.
+   */
   private async rescheduleLatest(): Promise<void> {
-    const pointers = await this.store.latestPointers()
-    for (const [sessionID, messageID] of this.latestInMemory) pointers.set(sessionID, messageID)
-    for (const [sessionID, messageID] of pointers) {
+    const pass = ++this.rescheduleSeq
+    for (const [sessionID, messageID] of [...this.latestInMemory]) {
+      if (pass !== this.rescheduleSeq) return
+      const generation = this.generation(sessionID)
+      const pointer = await this.store.getLatestPointer(sessionID)
+      // An admitted session whose first record has not landed has no pointer yet; only this instance admits.
+      const own = this.deps.location
+      if (own !== undefined && pointer !== undefined && pointer.directory !== own) {
+        this.counters.rescheduleNotOwner++
+        continue
+      }
       const text = await this.deps.text.take(sessionID, messageID)
-      if (text === undefined) continue
-      await this.store.deleteRewrite(sessionID, messageID)
+      if (text === undefined) {
+        this.counters.rescheduleNoText++
+        continue
+      }
+      if (
+        pass !== this.rescheduleSeq ||
+        generation !== this.generation(sessionID) ||
+        this.latestInMemory.get(sessionID) !== messageID ||
+        !this.getState().settings.enabled
+      ) {
+        this.counters.rescheduleStale++
+        continue
+      }
       this.dedupe.forget(messageID)
       this.counters.rescheduled++
       await this.admit(sessionID, messageID, text, { supersede: true, force: false })
@@ -253,7 +310,7 @@ export class Service {
       provider: settings.provider,
       model: settings.model,
       at: this.now(),
-    })
+    }, this.deps.location)
     if (generation !== this.generation(sessionID)) {
       await this.store.clearSession(sessionID)
       return { status: "none" }
@@ -371,7 +428,7 @@ export class Service {
       this.release(sessionID, messageID, jobID)
       return
     }
-    await this.store.putRewrite(sessionID, messageID, record)
+    await this.store.putRewrite(sessionID, messageID, record, this.deps.location)
     // The write is asynchronous, so the session may have been deleted or reverted while it landed.
     if (job.generation !== this.generation(sessionID)) {
       this.counters.discardedStale++

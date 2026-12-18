@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest"
 import { SHORT_REASON, type RewriteStatus } from "../src/protocol.js"
 import { labelFor } from "../src/core/labels.js"
 import { ProviderError, STUB_PREFIX, StubProvider, type RewriteProvider, type RewriteRequest } from "../src/server/provider.js"
-import { NO_MODEL_REASON, Service, type ServiceDeps } from "../src/server/service.js"
+import { NO_MODEL_REASON, NOT_OWNER_REASON, Service, type ServiceDeps } from "../src/server/service.js"
 import { Store } from "../src/server/store.js"
-import { BufferedTextSource } from "../src/server/text.js"
+import { BufferedTextSource, type TextSource } from "../src/server/text.js"
 import { deferred, flush, MemoryKv, stepEnded, textEnded, type Deferred } from "./helpers.js"
 
 const DEFAULT_LABEL = labelFor("")
@@ -711,5 +711,185 @@ describe("Service multi-step turns", () => {
     expect((await service.getRewrite({ sessionID: "s", messageID: "m", retry: true })).status).toBe("pending")
     await flush()
     expect(recorder.requests).toHaveLength(1)
+  })
+})
+
+describe("Service session ownership", () => {
+  const A = "/work/a"
+  const B = "/work/b"
+  const at = (directory: string, event: { type: string; data: unknown }) => ({ ...event, location: { directory } })
+
+  /** One instance per location over a shared key-value store; `takes` records every text read. */
+  function instance(kv: MemoryKv, location: string, provider: RewriteProvider, extra: Partial<ServiceDeps> = {}) {
+    const buffered = new BufferedTextSource()
+    const takes: string[] = []
+    const text: TextSource = {
+      take: async (sessionID, messageID) => {
+        takes.push(`${sessionID}/${messageID}`)
+        return buffered.take(sessionID, messageID)
+      },
+    }
+    const service = new Service({
+      store: new Store(kv),
+      text,
+      feed: buffered,
+      options: { minChars: 0 },
+      location,
+      provider: () => provider,
+      publishRewrite: () => {},
+      publishState: () => {},
+      now: () => 1000,
+      ...extra,
+    })
+    const answer = async (sessionID: string, messageID: string, body: string) => {
+      await service.handleEvent(at(location, textEnded(sessionID, messageID, 0, body)))
+      await service.handleEvent(at(location, stepEnded(sessionID, messageID)))
+      await flush()
+    }
+    return { service, answer, takes, buffered }
+  }
+
+  it("stamps the owner's directory on the latest pointer", async () => {
+    const kv = new MemoryKv()
+    const a = instance(kv, A, new Recorder())
+    await a.answer("s", "m", "text")
+    expect(kv.data.get("session/s/latest")).toEqual({ messageID: "m", directory: A })
+  })
+
+  it("reschedules only the sessions this process admitted and this location owns", async () => {
+    const kv = new MemoryKv()
+    const recorderA = new Recorder()
+    const a = instance(kv, A, recorderA)
+    const b = instance(kv, B, new Recorder())
+    await a.answer("sa", "ma", "answer in a")
+    await b.answer("sb", "mb", "answer in b")
+    expect(await a.service.getRewrite({ sessionID: "sb" })).toMatchObject({ status: "ready", messageID: "mb" })
+    recorderA.requests.length = 0
+    a.takes.length = 0
+
+    await a.service.setOverride({ style: "5y" })
+    await flush()
+    await flush()
+    expect(recorderA.requests.map((request) => request.text)).toEqual(["answer in a"])
+    expect(a.takes).toEqual(["sa/ma"])
+    expect(a.service.counters.rescheduled).toBe(1)
+    expect(a.service.counters.rescheduleNotOwner).toBe(1)
+  })
+
+  it("does not reschedule a session whose pointer moved to another location", async () => {
+    const kv = new MemoryKv()
+    const recorder = new Recorder()
+    const a = instance(kv, A, recorder)
+    await a.answer("s", "m", "text")
+    recorder.requests.length = 0
+    kv.data.set("session/s/latest", { messageID: "m", directory: B })
+    await a.service.setOverride({ style: "tldr" })
+    await flush()
+    expect(recorder.requests).toHaveLength(0)
+    expect(a.service.counters.rescheduleNotOwner).toBe(1)
+  })
+
+  it("never reads text for a session that only exists in storage", async () => {
+    const kv = new MemoryKv()
+    kv.data.set("session/old/latest", { messageID: "mo", directory: A })
+    kv.data.set("rewrite/old/mo", { status: "ready", text: "r", provider: "stub", model: "stub", at: 1 })
+    const recorder = new Recorder()
+    const a = instance(kv, A, recorder)
+    await a.service.setOverride({ style: "tldr" })
+    await flush()
+    expect(a.takes).toEqual([])
+    expect(recorder.requests).toHaveLength(0)
+  })
+
+  it("lets neither location reschedule a legacy pointer, but lets one claim it on demand", async () => {
+    const kv = new MemoryKv()
+    kv.data.set("session/L/latest", "mL")
+    kv.data.set("rewrite/L/mL", { status: "failed", reason: "x", provider: "stub", model: "stub", at: 1 })
+    const recorderA = new Recorder()
+    const a = instance(kv, A, recorderA)
+    const b = instance(kv, B, new Recorder())
+    await a.buffered.observe({ kind: "textEnded", sessionID: "L", assistantMessageID: "mL", ordinal: 0, text: "legacy text" })
+    await b.buffered.observe({ kind: "textEnded", sessionID: "L", assistantMessageID: "mL", ordinal: 0, text: "legacy text" })
+
+    expect((await a.service.getRewrite({ sessionID: "L" })).status).toBe("failed")
+    expect((await b.service.getRewrite({ sessionID: "L" })).status).toBe("failed")
+    a.takes.length = 0
+    await a.service.setOverride({ style: "tldr" })
+    await flush()
+    expect(a.takes).toEqual([])
+    expect(a.service.counters.rescheduleNotOwner).toBe(1)
+    expect(recorderA.requests).toHaveLength(0)
+
+    expect((await a.service.getRewrite({ sessionID: "L", retry: true })).status).toBe("pending")
+    await flush()
+    expect(kv.data.get("session/L/latest")).toEqual({ messageID: "mL", directory: A })
+    expect(await b.service.getRewrite({ sessionID: "L", messageID: "mNext" })).toEqual({
+      status: "skipped",
+      messageID: "mNext",
+      reason: NOT_OWNER_REASON,
+    })
+  })
+
+  it("refuses on-demand admission for a session owned elsewhere and writes nothing", async () => {
+    const kv = new MemoryKv()
+    kv.data.set("session/s/latest", { messageID: "m", directory: B })
+    kv.data.set("rewrite/s/m", { status: "failed", reason: "x", provider: "stub", model: "stub", at: 1 })
+    const recorder = new Recorder()
+    const a = instance(kv, A, recorder)
+    await a.buffered.observe({ kind: "textEnded", sessionID: "s", assistantMessageID: "m2", ordinal: 0, text: "t" })
+    const before = JSON.stringify([...kv.data])
+    const expected = (messageID: string) => ({ status: "skipped", messageID, reason: NOT_OWNER_REASON })
+    expect(await a.service.getRewrite({ sessionID: "s", retry: true })).toEqual(expected("m"))
+    expect(await a.service.getRewrite({ sessionID: "s", messageID: "m2" })).toEqual(expected("m2"))
+    expect(a.service.counters.skippedNotOwner).toBe(2)
+    expect(recorder.requests).toHaveLength(0)
+    expect(JSON.stringify([...kv.data])).toBe(before)
+  })
+
+  it("keeps the old record when a rescheduled attempt is aborted", async () => {
+    const kv = new MemoryKv()
+    const gated = new Gated()
+    const a = instance(kv, A, gated)
+    await a.answer("s", "m", "text")
+    gated.calls[0]?.gate.resolve("first rewrite")
+    await flush()
+    await a.service.setOverride({ style: "tldr" })
+    await flush()
+    expect(gated.calls).toHaveLength(2)
+    expect(await a.service.getRewrite({ sessionID: "s" })).toMatchObject({ status: "pending" })
+    await a.service.setOverride({ enabled: false })
+    await flush()
+    expect(await a.service.getRewrite({ sessionID: "s" })).toMatchObject({ status: "ready", text: "first rewrite" })
+  })
+
+  it("does not let a reschedule pass that waited on the text replace a newer answer", async () => {
+    const kv = new MemoryKv()
+    const recorder = new Recorder()
+    const gate = deferred<void>()
+    let hold = false
+    const buffered = new BufferedTextSource()
+    const text: TextSource = {
+      take: async (sessionID, messageID) => {
+        if (hold) {
+          hold = false
+          await gate.promise
+        }
+        return buffered.take(sessionID, messageID)
+      },
+    }
+    const a = instance(kv, A, recorder, { text, feed: buffered })
+    await a.answer("s", "m1", "first")
+    recorder.requests.length = 0
+    hold = true
+    await a.service.setOverride({ style: "tldr" })
+    await flush()
+    await a.service.handleEvent(at(A, textEnded("s", "m2", 0, "second")))
+    await a.service.handleEvent(at(A, stepEnded("s", "m2")))
+    gate.resolve()
+    await flush()
+    await flush()
+    expect(recorder.requests.map((request) => request.text)).toEqual(["second"])
+    expect(a.service.counters.rescheduleStale).toBe(1)
+    expect(await a.service.getRewrite({ sessionID: "s" })).toMatchObject({ messageID: "m2" })
   })
 })

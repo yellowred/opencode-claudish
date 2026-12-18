@@ -12,7 +12,7 @@ describe("Store", () => {
     await store.putOverrides({ enabled: false })
     expect([...kv.data.keys()].sort()).toEqual(["overrides", "rewrite/ses_1/msg_1", "session/ses_1/latest"])
     expect(keys.latest("ses_1")).toBe("session/ses_1/latest")
-    expect(await store.getLatest("ses_1")).toBe("msg_1")
+    expect(await store.getLatestPointer("ses_1")).toEqual({ messageID: "msg_1" })
     expect(await store.getRewrite("ses_1", "msg_1")).toEqual(record)
     expect(await store.getOverrides()).toEqual({ enabled: false })
   })
@@ -35,7 +35,7 @@ describe("Store", () => {
     await store.putRewrite("s", "m2", record)
     expect(kv.data.size).toBe(0)
     expect(await store.getRewrite("s", "m1")).toEqual(record)
-    expect(await store.getLatest("s")).toBe("m2")
+    expect(await store.getLatestPointer("s")).toEqual({ messageID: "m2" })
     expect(logs).toHaveLength(1)
     expect(logs[0]).toContain("disk full")
   })
@@ -58,7 +58,7 @@ describe("Store", () => {
     await store.putRewrite("b", "m2", record)
     await store.clearSession("a")
     expect(await store.getRewrite("a", "m1")).toBeUndefined()
-    expect(await store.getLatest("a")).toBeUndefined()
+    expect(await store.getLatestPointer("a")).toBeUndefined()
     expect(await store.getRewrite("b", "m2")).toEqual(record)
   })
 
@@ -68,7 +68,7 @@ describe("Store", () => {
       throw new Error("unreadable")
     }
     const store = new Store(kv)
-    expect(await store.getLatest("s")).toBeUndefined()
+    expect(await store.getLatestPointer("s")).toBeUndefined()
   })
 
   it("round-trips the rewrite overrides and drops invalid stored ones", async () => {
@@ -80,20 +80,17 @@ describe("Store", () => {
     expect(await store.getOverrides()).toEqual({})
   })
 
-  it("lists every session's latest pointer, including ones held in memory", async () => {
+  it("stores the owner's directory with the pointer and still reads a legacy string pointer", async () => {
     const kv = new MemoryKv()
     const store = new Store(kv)
-    await store.putRewrite("a", "ma", record)
-    kv.failWrites = true
-    await store.putRewrite("b", "mb", record)
-    expect(Object.fromEntries(await store.latestPointers())).toEqual({ a: "ma", b: "mb" })
-  })
-
-  it("deletes one record and keeps the latest pointer", async () => {
-    const store = new Store(new MemoryKv())
-    await store.putRewrite("s", "m", record)
-    await store.deleteRewrite("s", "m")
-    expect(await store.getRewrite("s", "m")).toBeUndefined()
-    expect(await store.getLatest("s")).toBe("m")
+    await store.putRewrite("a", "ma", record, "/work/a")
+    expect(kv.data.get("session/a/latest")).toEqual({ messageID: "ma", directory: "/work/a" })
+    expect(await store.getLatestPointer("a")).toEqual({ messageID: "ma", directory: "/work/a" })
+    kv.data.set("session/old/latest", "mo")
+    expect(await store.getLatestPointer("old")).toEqual({ messageID: "mo" })
+    kv.data.set("session/bad/latest", { directory: "/x" })
+    expect(await store.getLatestPointer("bad")).toBeUndefined()
+    kv.data.set("session/num/latest", 4)
+    expect(await store.getLatestPointer("num")).toBeUndefined()
   })
 })

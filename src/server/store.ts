@@ -24,6 +24,12 @@ export interface StoredRewrite {
   at: number
 }
 
+/** The newest rewritten message of a session and, once claimed, the location that owns the session. */
+export interface LatestPointer {
+  messageID: string
+  directory?: string
+}
+
 const SESSION_PREFIX = "session/"
 
 export const keys = {
@@ -62,40 +68,21 @@ export class Store {
     return isStoredRewrite(value) ? value : undefined
   }
 
-  async putRewrite(sessionID: string, messageID: string, record: StoredRewrite): Promise<void> {
+  /** Writes the record and moves the session's latest pointer to it, stamped with the owner's directory when known. */
+  async putRewrite(sessionID: string, messageID: string, record: StoredRewrite, directory?: string): Promise<void> {
     await this.write(keys.rewrite(sessionID, messageID), record as unknown as Json)
-    await this.write(keys.latest(sessionID), messageID)
+    const pointer: Json = directory === undefined ? { messageID } : { messageID, directory }
+    await this.write(keys.latest(sessionID), pointer)
   }
 
-  async deleteRewrite(sessionID: string, messageID: string): Promise<void> {
-    await this.erase(keys.rewrite(sessionID, messageID))
-  }
-
-  /** Every session that has a latest-rewrite pointer, durable or held in memory. */
-  async latestPointers(): Promise<Map<string, string>> {
-    const pointers = new Map<string, string>()
-    const suffix = "/latest"
-    const accept = (key: string, value: Json | undefined) => {
-      if (typeof value !== "string" || !key.endsWith(suffix)) return
-      pointers.set(key.slice(SESSION_PREFIX.length, key.length - suffix.length), value)
-    }
-    try {
-      let after: string | undefined
-      do {
-        const page = await this.kv.scan({ prefix: SESSION_PREFIX, ...(after === undefined ? {} : { after }), limit: 200 })
-        for (const entry of page.entries) accept(entry.key, entry.value)
-        after = page.next
-      } while (after !== undefined)
-    } catch (error) {
-      this.warn("scan", error)
-    }
-    for (const [key, value] of this.memory) if (key.startsWith(SESSION_PREFIX)) accept(key, value)
-    return pointers
-  }
-
-  async getLatest(sessionID: string): Promise<string | undefined> {
+  /** A legacy pointer was a bare message id string; it parses without a directory. */
+  async getLatestPointer(sessionID: string): Promise<LatestPointer | undefined> {
     const value = await this.read(keys.latest(sessionID))
-    return typeof value === "string" ? value : undefined
+    if (typeof value === "string" && value.length > 0) return { messageID: value }
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined
+    const { messageID, directory } = value
+    if (typeof messageID !== "string" || messageID.length === 0) return undefined
+    return typeof directory === "string" && directory.length > 0 ? { messageID, directory } : { messageID }
   }
 
   async getOverrides(): Promise<Overrides> {
